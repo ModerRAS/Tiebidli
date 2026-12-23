@@ -1063,6 +1063,21 @@ impl Db {
         Ok(())
     }
 
+    /// 更新正文并在同一事务内删除指定原文的附属修订稿（XML-RPC 发布修订稿用）。
+    pub async fn save_content_drop_revision(
+        &self,
+        input: &ContentInput,
+        drop_revision: Option<(i64, i64)>,
+    ) -> Result<i64, sqlx::Error> {
+        let mut tx = self.begin().await?;
+        let cid = save_content_tx(self, &mut tx, input).await?;
+        if let Some((parent, revision)) = drop_revision {
+            delete_revision_cid_tx(self, &mut tx, parent, revision).await?;
+        }
+        tx.commit().await?;
+        Ok(cid)
+    }
+
     /// 后台一次保存：内容、分类、标签、字段和附件在同一事务里提交。
     pub async fn save_editor(&self, save: &EditorSave) -> Result<i64, SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Db)?;
@@ -1869,7 +1884,16 @@ async fn save_content_tx(
             .execute(&mut **tx)
             .await?;
         if done.rows_affected() == 0 {
-            return Err(sqlx::Error::RowNotFound);
+            // MySQL 默认 affected rows 对“值未变化”的 UPDATE 返回 0，不能据此判不存在；
+            // 只有记录确实不存在（被并发删除）才报错。
+            let exists_sql = format!("SELECT cid FROM {} WHERE cid = ?", db.table("contents"));
+            let exists = sqlx::query(&exists_sql)
+                .bind(cid)
+                .fetch_optional(&mut **tx)
+                .await?;
+            if exists.is_none() {
+                return Err(sqlx::Error::RowNotFound);
+            }
         }
         cid
     } else {
@@ -2199,6 +2223,9 @@ async fn apply_fields_tx(
                     .bind(&stored_name)
                     .execute(&mut **tx)
                     .await?;
+                // 记录旧存储名：MySQL 排序规则可能把重音/大小写不同的两个名字视为同一行，
+                // 后续按 loaded 清理时不能把这个刚更新的字段删掉。
+                kept.push(stored_name);
             } else {
                 let sql = format!(
                     "UPDATE {} SET type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
@@ -2265,37 +2292,42 @@ async fn attach_files_tx(
     let order = db.order_col();
     for (index, cid) in ids.iter().enumerate() {
         // 非编辑只能挂自己的、尚未归档或已属于本文的附件；越权/不存在让整个保存回滚。
-        if actor_is_editor {
-            let sql = format!(
+        // 先查归属再 UPDATE：MySQL 对值未变化的 UPDATE 返回 0 affected rows，不能拿它判越权。
+        // 非编辑允许：① 附件本来就挂在本文章（即使是编辑上传的，作者编辑时需保留）；② 自己上传且尚未归档的附件。
+        let check = if actor_is_editor {
+            format!(
+                "SELECT cid FROM {} WHERE cid = ? AND type = 'attachment'",
+                db.table("contents")
+            )
+        } else {
+            format!(
+                "SELECT cid FROM {} WHERE cid = ? AND type = 'attachment' AND (parent = ? OR (authorId = ? AND parent = 0))",
+                db.table("contents")
+            )
+        };
+        let mut q = sqlx::query(&check).bind(cid);
+        if !actor_is_editor {
+            q = q.bind(parent).bind(actor_uid);
+        }
+        if q.fetch_optional(&mut **tx).await?.is_none() {
+            return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
+        }
+        let sql = if actor_is_editor {
+            format!(
                 "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment'",
                 db.table("contents")
-            );
-            let done = sqlx::query(&sql)
-                .bind(parent)
-                .bind((index as i64) + 1)
-                .bind(cid)
-                .execute(&mut **tx)
-                .await?;
-            if done.rows_affected() == 0 {
-                return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
-            }
+            )
         } else {
-            let sql = format!(
-                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment' AND authorId = ? AND (parent = 0 OR parent = ?)",
+            format!(
+                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment' AND (parent = ? OR (authorId = ? AND parent = 0))",
                 db.table("contents")
-            );
-            let done = sqlx::query(&sql)
-                .bind(parent)
-                .bind((index as i64) + 1)
-                .bind(cid)
-                .bind(actor_uid)
-                .bind(parent)
-                .execute(&mut **tx)
-                .await?;
-            if done.rows_affected() == 0 {
-                return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
-            }
+            )
+        };
+        let mut q = sqlx::query(&sql).bind(parent).bind((index as i64) + 1).bind(cid);
+        if !actor_is_editor {
+            q = q.bind(parent).bind(actor_uid);
         }
+        q.execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -2313,6 +2345,28 @@ async fn delete_revision_tx(
     let Some(revision) = row.and_then(|r| col_i64(&r, "cid").ok()) else {
         return Ok(());
     };
+    delete_revision_cid_tx(db, tx, parent, revision).await
+}
+
+/// 精确删除指定修订稿（必须确实挂在 parent 下且是 draft 类型），连同它的关系和评论一并清理。
+async fn delete_revision_cid_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    parent: i64,
+    revision: i64,
+) -> Result<(), sqlx::Error> {
+    let exists = format!(
+        "SELECT cid FROM {} WHERE cid = ? AND parent = ? AND (type = 'post_draft' OR type = 'page_draft')",
+        db.table("contents")
+    );
+    let found = sqlx::query(&exists)
+        .bind(revision)
+        .bind(parent)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if found.is_none() {
+        return Ok(());
+    }
     let mids = related_mids_tx(db, tx, revision).await?;
     for table in ["relationships", "comments", "fields", "contents"] {
         let sql = format!("DELETE FROM {} WHERE cid = ?", db.table(table));

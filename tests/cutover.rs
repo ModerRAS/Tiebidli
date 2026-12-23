@@ -1324,6 +1324,115 @@ async fn lists_find_records_beyond_old_caps() {
 }
 
 #[tokio::test]
+async fn xmlrpc_partial_update_and_revision_publish_preserve_original_fields() {
+    let (app, db) = boot().await;
+    let rpc = |cid: i64, fields: &str| {
+        format!(
+            r#"<?xml version="1.0"?><methodCall><methodName>metaWeblog.editPost</methodName><params>
+            <param><value><int>{cid}</int></value></param>
+            <param><value><string>admin</string></value></param>
+            <param><value><string>adminpass</string></value></param>
+            <param><value><struct>{fields}</struct></value></param>
+            <param><value><boolean>1</boolean></value></param>
+            </params></methodCall>"#
+        )
+    };
+    // 普通部分更新：只改状态，不应清空标题、正文、slug。
+    let (status, body, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/action/xmlrpc")
+            .header("content-type", "text/xml")
+            .body(Body::from(rpc(
+                10,
+                "<member><name>post_status</name><value><string>publish</string></value></member>",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("<fault>"), "{body}");
+    assert_eq!(scalar_text(&db, r#"SELECT title FROM "typecho_contents" WHERE cid = 10"#).await, "原文A");
+    assert_eq!(scalar_text(&db, r#"SELECT slug FROM "typecho_contents" WHERE cid = 10"#).await, "post-a");
+    assert_eq!(scalar_text(&db, r#"SELECT text FROM "typecho_contents" WHERE cid = 10"#).await, "旧版");
+
+    // 修订稿发布：只带状态，应更新原 cid，保留原字段和未提交的分类/标签，并只删除本修订稿。
+    insert_content(&db, 20, "修订标题", "rev-slug", 1_700_000_200, "修订正文", "post_draft", "draft", 10).await;
+    insert_content(&db, 21, "更晚的修订", "rev-newer", 1_700_000_300, "更晚正文", "post_draft", "draft", 10).await;
+    let (status, body, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/action/xmlrpc")
+            .header("content-type", "text/xml")
+            .body(Body::from(rpc(
+                20,
+                "<member><name>post_status</name><value><string>publish</string></value></member>",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("<fault>"), "{body}");
+    assert_eq!(scalar_text(&db, r#"SELECT title FROM "typecho_contents" WHERE cid = 10"#).await, "原文A");
+    assert_eq!(scalar_text(&db, r#"SELECT slug FROM "typecho_contents" WHERE cid = 10"#).await, "post-a");
+    assert_eq!(scalar_text(&db, r#"SELECT text FROM "typecho_contents" WHERE cid = 10"#).await, "旧版");
+    assert_eq!(scalar_text(&db, r#"SELECT type FROM "typecho_contents" WHERE cid = 10"#).await, "post");
+    assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE cid = 20"#).await, 0);
+    assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE cid = 21"#).await, 1, "不能误删另一条更晚修订稿");
+    assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_relationships" WHERE cid = 10"#).await, 2, "未提交分类/标签应保留");
+}
+
+#[tokio::test]
+async fn contributor_can_resave_post_with_editor_uploaded_attachment() {
+    let (_app, db) = boot().await;
+    let stored = tiebidli::auth::md5_hex(b"contribpass");
+    sqlx::query(
+        r#"INSERT INTO "typecho_users"
+        ("uid","name","password","mail","url","screenName","created","activated","logged","group","authCode")
+        VALUES (2, 'contributor', ?, 'c@example.com', '', '投稿者', 1600000000, 1, 0, 'contributor', NULL)"#,
+    )
+    .bind(stored)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // 编辑（uid=1）替作者（uid=2）的文章 cid=10 上传并挂载附件 78。
+    insert_content(&db, 78, "编辑上传的图", "editor-att", 1_700_000_100, "x", "attachment", "publish", 10).await;
+    let save = tiebidli::write::EditorSave {
+        input: tiebidli::write::ContentInput {
+            cid: Some(10),
+            title: "作者修订".into(),
+            slug: "post-a".into(),
+            text: "作者正文".into(),
+            created: 1_700_000_000,
+            kind: "post".into(),
+            status: "publish".into(),
+            password: String::new(),
+            allow_comment: true,
+            allow_ping: true,
+            allow_feed: true,
+            author_id: 2,
+            parent: 0,
+            sort_order: 0,
+            categories: vec![1],
+            tags: vec!["标签甲".into()],
+        },
+        fields: None,
+        attachments: Some(vec![78]),
+        attachment_parent: 10,
+        delete_revision_of: None,
+        actor_uid: 2,
+        actor_is_editor: false,
+    };
+    let cid = db.save_editor(&save).await.expect("作者应能保留编辑上传的既有附件并保存文章");
+    assert_eq!(cid, 10);
+    assert_eq!(scalar_text(&db, r#"SELECT title FROM "typecho_contents" WHERE cid = 10"#).await, "作者修订");
+    assert_eq!(scalar_i64(&db, r#"SELECT parent FROM "typecho_contents" WHERE cid = 78"#).await, 10);
+    assert_eq!(scalar_i64(&db, r#"SELECT authorId FROM "typecho_contents" WHERE cid = 78"#).await, 1, "保留附件上传者不变");
+}
+
+#[tokio::test]
 async fn backup_page_states_dat_scope() {
     let (app, db) = boot().await;
     let cookie = login(&app).await;

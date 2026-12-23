@@ -25,7 +25,7 @@ use std::sync::Arc;
 const PAGE: usize = 20;
 
 /// 串行化后台保存与丢弃草稿：避免同一原文并发保存创建多条修订稿，或保存与发布互相踩踏。
-static SAVE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SAVE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 tokio::task_local! {
     static PAGE_URL: String;

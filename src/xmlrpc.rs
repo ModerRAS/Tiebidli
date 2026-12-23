@@ -329,6 +329,8 @@ async fn save_post(
     if !user.pass("contributor") {
         return Err(fault(403, "没有写权限"));
     }
+    // 与后台保存共用串行锁，避免 XML-RPC 与后台同时保存/发布修订稿。
+    let _save_guard = crate::admin::SAVE_SERIAL.lock().await;
     let mut existing = if let Some(cid) = cid {
         match db.content_by_id(cid).await.map_err(|e| fault(500, &e.to_string()))? {
             Some(post) => {
@@ -342,29 +344,6 @@ async fn save_post(
     } else {
         None
     };
-    let title = content
-        .get("title")
-        .map(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "未命名文档".into());
-    let mut text = content
-        .get("description")
-        .map(|v| v.as_str())
-        .unwrap_or_default();
-    if let Some(more) = content.get("mt_text_more").map(|v| v.as_str()) {
-        if !more.is_empty() {
-            text = format!("{text}\n<!--more-->\n{more}");
-        }
-    }
-    if site.flag("xmlrpcMarkdown", false) && !text.contains("<!--markdown-->") {
-        text = format!("<!--markdown-->{text}");
-    }
-    let slug = content
-        .get("wp_slug")
-        .or_else(|| content.get("slug"))
-        .or_else(|| content.get("mt_basename"))
-        .map(|v| v.as_str())
-        .unwrap_or_default();
     let mut status = if publish {
         "publish".to_string()
     } else {
@@ -388,7 +367,7 @@ async fn save_post(
     }
     // 对已发布原文的附属修订稿：发布/改状态时直接更新原文（保留原 cid），完成后删除修订稿，
     // 不能把 parent>0 的 *_draft 直接改成第二篇 post/page。保持 draft 时仍更新修订稿本身。
-    let mut revision_parent: Option<i64> = None;
+    let mut revision_drop: Option<(i64, i64)> = None;
     if status != "draft" {
         if let Some(rev) = existing
             .as_ref()
@@ -403,10 +382,41 @@ async fn save_post(
             if let Err((code, msg)) = ensure_write(user, &target) {
                 return Err(fault(code, &msg));
             }
-            revision_parent = Some(parent_id);
+            revision_drop = Some((parent_id, rev.cid));
             existing = Some(target);
         }
     }
+    // 部分更新：请求没有带 title/description/slug 时保留目标文章的对应值，不能写默认空值覆盖。
+    let title = content
+        .get("title")
+        .map(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| "未命名文档".into())
+        });
+    let mut text = match content.get("description").map(|v| v.as_str()) {
+        Some(value) => value.to_string(),
+        None => existing.as_ref().map(|p| p.text.clone()).unwrap_or_default(),
+    };
+    if let Some(more) = content.get("mt_text_more").map(|v| v.as_str()) {
+        if !more.is_empty() {
+            text = format!("{text}\n<!--more-->\n{more}");
+        }
+    }
+    if site.flag("xmlrpcMarkdown", false) && !text.contains("<!--markdown-->") {
+        text = format!("<!--markdown-->{text}");
+    }
+    let slug = content
+        .get("wp_slug")
+        .or_else(|| content.get("slug"))
+        .or_else(|| content.get("mt_basename"))
+        .map(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| existing.as_ref().map(|p| p.slug.clone()).unwrap_or_default());
     let created = content
         .get("dateCreated")
         .and_then(|v| parse_date(&v.as_str()))
@@ -454,7 +464,7 @@ async fn save_post(
         None => kind,
     };
     let cid = db
-        .save_content(&ContentInput {
+        .save_content_drop_revision(&ContentInput {
             cid: existing.as_ref().map(|p| p.cid),
             title,
             slug,
@@ -474,12 +484,9 @@ async fn save_post(
                 .unwrap_or_else(|| existing.as_ref().map(|p| p.sort_order).unwrap_or(0)),
             categories,
             tags,
-        })
+        }, revision_drop)
         .await
         .map_err(|e| fault(500, &e.to_string()))?;
-    if let Some(parent_id) = revision_parent {
-        let _ = db.delete_revision_of(parent_id).await;
-    }
     Ok(cid)
 }
 
