@@ -83,18 +83,42 @@ pub fn create_index_sql(dialect: &Dialect, prefix: &str, name: &str, cols: &str)
 pub async fn ensure_table(db: &Db) -> Result<(), sqlx::Error> {
     let t = db.table("access_log");
     sqlx::query(&create_table_sql(&db.dialect, &t)).execute(&db.pool).await?;
-    // 索引建失败不阻断启用（MySQL 对 IF NOT EXISTS 支持不一）。
     for (name, cols) in [
         ("time", "time"),
         ("path", "path"),
         ("content_id", "content_id"),
         ("meta_id", "meta_id"),
     ] {
-        let _ = sqlx::query(&create_index_sql(&db.dialect, &db.prefix, name, cols))
+        if index_exists(db, name).await? {
+            continue;
+        }
+        sqlx::query(&create_index_sql(&db.dialect, &db.prefix, name, cols))
             .execute(&db.pool)
-            .await;
+            .await?;
     }
     Ok(())
+}
+
+async fn index_exists(db: &Db, name: &str) -> Result<bool, sqlx::Error> {
+    let index = format!("{}access_log_{name}", db.prefix);
+    let sql = match db.dialect {
+        Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1",
+        Dialect::Mysql => {
+            "SELECT INDEX_NAME AS name FROM information_schema.statistics \
+             WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1"
+        }
+    };
+    let row = if db.dialect == Dialect::Mysql {
+        let table = format!("{}access_log", db.prefix);
+        sqlx::query(sql)
+            .bind(table)
+            .bind(&index)
+            .fetch_optional(&db.pool)
+            .await?
+    } else {
+        sqlx::query(sql).bind(&index).fetch_optional(&db.pool).await?
+    };
+    Ok(row.is_some())
 }
 
 /// 确保 `contents.views` 列存在，不存在则 `ALTER` 补上。
@@ -113,9 +137,22 @@ pub async fn ensure_views_column(db: &Db) -> Result<(), sqlx::Error> {
             db.table("contents")
         ),
     };
-    // 列已存在时的竞态直接忽略，由调用方继续。
-    let _ = sqlx::query(&alter).execute(&db.pool).await;
-    Ok(())
+    if let Err(err) = sqlx::query(&alter).execute(&db.pool).await {
+        if views_column_exists(db).await {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if views_column_exists(db).await {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol("contents.views 列未能加上".into()))
+    }
+}
+
+pub async fn views_column_exists(db: &Db) -> bool {
+    let probe = format!("SELECT views FROM {} LIMIT 1", db.table("contents"));
+    sqlx::query(&probe).fetch_optional(&db.pool).await.is_ok()
 }
 
 pub async fn table_exists(db: &Db) -> bool {
@@ -137,6 +174,9 @@ pub async fn log_visit(
     cid: Option<i64>,
     mid: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    if !table_exists(db).await {
+        return Ok(());
+    }
     let (path, query) = split_url(url);
     let ip_num = ip_to_int(ip);
     let parsed = access_ua::parse(ua);
@@ -233,9 +273,11 @@ pub async fn get_views(db: &Db, cid: i64) -> i64 {
     col_i64(&row, "views").unwrap_or(0).max(0)
 }
 
-/// `views + 1` 并返回新值；列缺失时先补列再写。
+/// `views + 1` 并返回新值。列不存在时直接返回，不改表。
 pub async fn increment_views(db: &Db, cid: i64) -> Result<i64, sqlx::Error> {
-    let _ = ensure_views_column(db).await;
+    if !views_column_exists(db).await {
+        return Ok(0);
+    }
     let sql = format!(
         "UPDATE {} SET views = COALESCE(views, 0) + 1 WHERE cid = ?",
         db.table("contents")

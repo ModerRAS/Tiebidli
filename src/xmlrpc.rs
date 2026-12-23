@@ -274,7 +274,13 @@ async fn dispatch(
                 return Ok(fault(code, &msg));
             }
             let status = if user.pass("editor") { "publish" } else { "waiting" };
-            db.save_content(&from_post(&post, status, post.created)).await?;
+            let mut input = from_post(&post, status, post.created);
+            if input.kind == "post_draft" {
+                input.kind = "post".into();
+            } else if input.kind == "page_draft" {
+                input.kind = "page".into();
+            }
+            db.save_content(&input).await?;
             Ok(ok_value(&val_bool(true)))
         }
         "blogger.deletePost" | "metaWeblog.deletePost" | "wp.deletePage" => {
@@ -405,6 +411,12 @@ async fn save_post(
         .get("wp_password")
         .map(|v| v.as_str())
         .unwrap_or_else(|| existing.as_ref().map(|p| p.password.clone()).unwrap_or_default());
+    let stored_kind = match existing.as_ref().map(|p| p.kind.as_str()) {
+        Some("post_draft") if status != "draft" => "post",
+        Some("page_draft") if status != "draft" => "page",
+        Some(saved) => saved,
+        None => kind,
+    };
     let cid = db
         .save_content(&ContentInput {
             cid: existing.as_ref().map(|p| p.cid),
@@ -412,14 +424,14 @@ async fn save_post(
             slug,
             text,
             created,
-            kind: kind.into(),
+            kind: stored_kind.into(),
             status: status.into(),
             password,
             allow_comment,
             allow_ping,
             allow_feed: existing.as_ref().map(|p| p.allow_feed).unwrap_or(true),
             author_id: existing.as_ref().map(|p| p.author_id).unwrap_or(user.uid),
-            parent: 0,
+            parent: existing.as_ref().map(|p| p.parent).unwrap_or(0),
             sort_order: content
                 .get("wp_page_order")
                 .map(|v| v.as_int())

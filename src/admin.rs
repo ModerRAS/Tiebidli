@@ -284,7 +284,10 @@ async fn links_page(
     if !plugins::is_active(&site, "Links") {
         return error_to("/admin/plugins.php", "请先启用 Links 插件");
     }
-    let _ = crate::friend_links::ensure_table(&state.db).await;
+    if !crate::friend_links::table_exists(&state.db).await {
+        let main = r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12"><p>Links 已启用，但缺少 links 表。请重新启用 Links。本页不会改表。</p></div></div>"#;
+        return layout(&site, &user, "links", "友情链接", None, "container", main);
+    }
     let links = crate::friend_links::list(&state.db).await.unwrap_or_default();
     let edit_lid = q.get("lid").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     let editing = if edit_lid > 0 {
@@ -405,7 +408,10 @@ async fn access_console(
     if !plugins::is_active(&site, "Access") {
         return error_to("/admin/plugins.php", "请先启用 Access 插件");
     }
-    let _ = crate::access::ensure_table(&state.db).await;
+    if !crate::access::table_exists(&state.db).await || !crate::access::views_column_exists(&state.db).await {
+        let main = r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12"><p>Access 已启用，但缺少访问日志表或 contents.views 列。请重新启用 Access。本页不会改表。</p></div></div>"#;
+        return layout(&site, &user, "access", "访问统计", None, "container", main);
+    }
     let page_size = plugins::plugin_setting(&site, "Access", "pageSize", "10")
         .parse::<i64>()
         .unwrap_or(10)
@@ -671,7 +677,9 @@ async fn links_edit_action(
     if !plugins::is_active(&site, "Links") {
         return error_to("/admin/links.php", "请先启用 Links 插件");
     }
-    let _ = crate::friend_links::ensure_table(&state.db).await;
+    if !crate::friend_links::table_exists(&state.db).await {
+        return error_to("/admin/links.php", "缺少 links 表，请重新启用 Links");
+    }
     let form = pairs(body);
     let verb = q
         .get("do")
@@ -1184,7 +1192,7 @@ async fn content_action(state: Arc<AppState>, headers: &HeaderMap, kind: &str, q
         }
         "deleteDraft" => {
             let cid = positive_id(q.get("cid")).or_else(|| positive_id(form.get("cid"))).unwrap_or(0);
-            delete_kind(&state, headers, cid, back).await
+            discard_draft(&state, headers, kind, cid, back).await
         }
         _ => {
             let cid = positive_id(q.get("cid")).or_else(|| positive_id(form.get("cid")));
@@ -1274,12 +1282,11 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let Ok((site, user, _)) = need(&state, &headers, "subscriber").await else {
         return redirect_login();
     };
-    let posts = state.db.list_contents("post", 200).await.unwrap_or_default();
-    let comments = state.db.list_comments(200).await.unwrap_or_default();
-    let mine: Vec<&Post> = posts.iter().filter(|p| p.author_id == user.uid).collect();
-    let published = mine.iter().filter(|p| p.status == "publish").count();
-    let my_comments = comments.iter().filter(|c| c.owner_id == user.uid && c.status == "approved").count();
-    let waiting = comments.iter().filter(|c| c.status == "waiting").count();
+    let published = state.db.count_published_posts(user.uid).await.unwrap_or(0);
+    let my_comments = state.db.count_approved_comments_for(user.uid).await.unwrap_or(0);
+    let waiting = state.db.count_comments_status("waiting").await.unwrap_or(0);
+    let recent = state.db.recent_published_posts(user.uid, 10).await.unwrap_or_default();
+    let recent_reply_rows = state.db.recent_comments_for(user.uid, 10).await.unwrap_or_default();
     let cats = site.categories.len();
     let mut start = String::new();
     if user.pass("contributor") {
@@ -1294,11 +1301,10 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         start.push_str("<li><a href=\"/admin/options-general.php\">系统设置</a></li>");
     }
     let mut recent_posts = String::new();
-    let shown: Vec<&Post> = mine.iter().filter(|p| p.status == "publish").take(10).copied().collect();
-    if shown.is_empty() {
+    if recent.is_empty() {
         recent_posts.push_str("<li><em>暂时没有文章</em></li>");
     } else {
-        for post in shown {
+        for post in &recent {
             recent_posts.push_str(&format!(
                 "<li><span>{}</span> <a href=\"{}\" class=\"title\">{}</a></li>",
                 date_short(post.created, site.timezone()),
@@ -1308,11 +1314,10 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         }
     }
     let mut recent_comments = String::new();
-    let mine_comments: Vec<_> = comments.iter().filter(|c| c.owner_id == user.uid).take(10).collect();
-    if mine_comments.is_empty() {
+    if recent_reply_rows.is_empty() {
         recent_comments.push_str("<li>暂时没有回复</li>");
     } else {
-        for c in mine_comments {
+        for c in &recent_reply_rows {
             recent_comments.push_str(&format!(
                 "<li><span>{}</span> <a class=\"title\" href=\"/admin/manage-comments.php?cid={}\">{}</a>: {}</li>",
                 date_short(c.created, site.timezone()),
@@ -1505,33 +1510,73 @@ async fn list_kind(state: &AppState, headers: &HeaderMap, kind: &str, q: &HashMa
     let Ok((site, user, _)) = need(state, headers, need_rank).await else {
         return redirect_login();
     };
-    let Ok(rows) = state.db.list_manage_contents(kind, 500).await else {
-        return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
-    };
     let status = q.get("status").map(|s| s.as_str()).unwrap_or("");
     let keywords = q.get("keywords").map(|s| s.as_str()).unwrap_or("");
     let category = q.get("category").and_then(|s| s.parse::<i64>().ok());
     let uid = q.get("uid").and_then(|s| s.parse::<i64>().ok());
     let all = q.get("__typecho_all_posts").map(|s| s == "on").unwrap_or(false);
-    let filtered: Vec<&Post> = rows
-        .iter()
-        .filter(|p| status_tab(status, p))
-        .filter(|p| author_visible(&user, all, uid, p.author_id))
-        .filter(|p| category.is_none_or(|mid| p.categories.iter().any(|c| c.mid == mid)))
-        .filter(|p| keywords.is_empty() || title_hit(&p.title, keywords))
-        .collect();
-    let page = q.get("page").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
-    let pages = filtered.len().div_ceil(PAGE).max(1);
-    let page = page.min(pages);
-    let slice = &filtered[(page - 1) * PAGE..filtered.len().min(page * PAGE)];
+    let author = if let Some(uid) = uid {
+        Some(uid)
+    } else if !user.pass("editor") || !all {
+        Some(user.uid)
+    } else {
+        None
+    };
+    let mut page = q.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let filter = crate::write::ManageFilter {
+        kind: kind.to_string(),
+        tab: status.to_string(),
+        author,
+        category,
+        keywords: keywords.to_string(),
+        page,
+        page_size: PAGE as i64,
+    };
+    let Ok((mut slice, total)) = state.db.list_manage_page(&filter).await else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
+    };
+    let pages = ((total as usize).div_ceil(PAGE)).max(1);
+    if page as usize > pages {
+        page = pages as i64;
+        let mut again = filter;
+        again.page = page;
+        let Ok((rows, _)) = state.db.list_manage_page(&again).await else {
+            return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
+        };
+        slice = rows;
+    }
+    let waiting = state
+        .db
+        .count_manage(&crate::write::ManageFilter {
+            kind: kind.to_string(),
+            tab: "waiting".into(),
+            author,
+            category: None,
+            keywords: String::new(),
+            page: 1,
+            page_size: PAGE as i64,
+        })
+        .await
+        .unwrap_or(0) as usize;
+    let drafts = state
+        .db
+        .count_manage(&crate::write::ManageFilter {
+            kind: kind.to_string(),
+            tab: "draft".into(),
+            author,
+            category: None,
+            keywords: String::new(),
+            page: 1,
+            page_size: PAGE as i64,
+        })
+        .await
+        .unwrap_or(0) as usize;
     let base = if kind == "page" { "/admin/manage-pages.php" } else { "/admin/manage-posts.php" };
     let write = if kind == "page" { "/admin/write-page.php" } else { "/admin/write-post.php" };
     let edit = if kind == "page" { "/admin/write-page.php?cid=" } else { "/admin/write-post.php?cid=" };
     let batch = if kind == "page" { "/action/contents-page-edit" } else { "/action/contents-post-edit" };
     let title = if kind == "page" { "管理独立页面" } else { "管理文章" };
     let key = if kind == "page" { "pages" } else { "posts" };
-    let waiting = rows.iter().filter(|p| status_tab("waiting", p) && author_visible(&user, all, uid, p.author_id)).count();
-    let drafts = rows.iter().filter(|p| status_tab("draft", p) && author_visible(&user, all, uid, p.author_id)).count();
     let mut tabs = String::new();
     for (name, label, n) in [("" , "可用", 0usize), ("waiting", "待审核", waiting), ("draft", "草稿", drafts)] {
         if kind == "page" && name == "waiting" {
@@ -1588,7 +1633,7 @@ async fn list_kind(state: &AppState, headers: &HeaderMap, kind: &str, q: &HashMa
         let empty = if kind == "page" { "没有任何页面" } else { "没有任何文章" };
         body_rows.push_str(&format!("<tr><td colspan=\"6\"><h6 class=\"typecho-list-table-title\">{empty}</h6></td></tr>"));
     }
-    for post in slice {
+    for post in &slice {
         let badge = status_badge(post);
         let view = links::content_path(&site, post);
         body_rows.push_str(&format!(
@@ -1610,7 +1655,7 @@ async fn list_kind(state: &AppState, headers: &HeaderMap, kind: &str, q: &HashMa
             date = html_escape(&date_word(post.created, site.timezone())),
         ));
     }
-    let pager = pager_html(page, pages, base, q);
+    let pager = pager_html(page as usize, pages, base, q);
     let cat_filter = search;
     let main = format!(
         r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12 typecho-list">
@@ -1644,23 +1689,8 @@ fn is_type_draft(post: &Post) -> bool {
     post.kind.ends_with("_draft")
 }
 
-fn status_tab(filter: &str, post: &Post) -> bool {
-    let draft = post.status == "draft" || is_type_draft(post);
-    match filter {
-        "waiting" => post.status == "waiting" && !is_type_draft(post),
-        "draft" => draft,
-        _ => post.status != "waiting" && !draft,
-    }
-}
-
-fn author_visible(user: &SessionUser, all: bool, uid: Option<i64>, author: i64) -> bool {
-    if let Some(uid) = uid {
-        return author == uid;
-    }
-    if !user.pass("editor") || !all {
-        return author == user.uid;
-    }
-    true
+fn is_published_original(post: &Post) -> bool {
+    matches!(post.kind.as_str(), "post" | "page") && post.status != "draft"
 }
 
 fn title_hit(title: &str, keywords: &str) -> bool {
@@ -1713,17 +1743,41 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
     } else {
         None
     };
+    if let Some(post) = existing.as_ref() {
+        if is_type_draft(post) && post.parent > 0 {
+            let dest = if kind == "page" {
+                format!("/admin/write-page.php?cid={}", post.parent)
+            } else {
+                format!("/admin/write-post.php?cid={}", post.parent)
+            };
+            return redirect(&dest);
+        }
+    }
+    let revision = if existing.as_ref().is_some_and(is_published_original) {
+        match state.db.revision_of_parent(existing.as_ref().unwrap().cid).await {
+            Ok(Some(rid)) => match state.db.content_by_id(rid).await {
+                Ok(Some(draft)) => Some(draft),
+                Ok(None) => None,
+                Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败"),
+            },
+            Ok(None) => None,
+            Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败"),
+        }
+    } else {
+        None
+    };
+    let shown = revision.as_ref().or(existing.as_ref());
     let action = if kind == "page" {
         "/action/contents-page-edit"
     } else {
         "/action/contents-post-edit"
     };
-    let title = existing.as_ref().map(|p| p.title.as_str()).unwrap_or("");
-    let slug = existing.as_ref().map(|p| p.slug.as_str()).unwrap_or("");
-    let text = existing.as_ref().map(|p| p.text.as_str()).unwrap_or("");
+    let title = shown.map(|p| p.title.as_str()).unwrap_or("");
+    let slug = shown.map(|p| p.slug.as_str()).unwrap_or("");
+    let text = shown.map(|p| p.text.as_str()).unwrap_or("");
     let status = existing.as_ref().map(|p| p.status.as_str()).unwrap_or("");
     let password = existing.as_ref().map(|p| p.password.as_str()).unwrap_or("");
-    let created = existing.as_ref().map(|p| p.created).unwrap_or(0);
+    let created = shown.map(|p| p.created).or_else(|| existing.as_ref().map(|p| p.created)).unwrap_or(0);
     let date_text = if created > 0 {
         date_word(created, site.timezone())
     } else {
@@ -1756,10 +1810,25 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
     } else {
         format!("{permalink} {slug_input}")
     };
-    let draft = if status == "draft" || existing.as_ref().is_some_and(|p| is_type_draft(p)) {
+    let draft = if revision.is_some() {
+        "<cite class=\"edit-draft-notice\">当前正在编辑的是未发布的草稿</cite>"
+    } else if status == "draft" || existing.as_ref().is_some_and(|p| is_type_draft(p)) {
         "<cite class=\"edit-draft-notice\">当前正在编辑的是未发布的草稿</cite>"
     } else {
         ""
+    };
+    let discard = if revision.is_some() {
+        let edit = if kind == "page" {
+            "/action/contents-page-edit"
+        } else {
+            "/action/contents-post-edit"
+        };
+        format!(
+            "<a class=\"btn\" href=\"{edit}?do=deleteDraft&cid={}\">删除草稿</a>",
+            cid.unwrap_or(0)
+        )
+    } else {
+        String::new()
     };
     let mut vis = String::new();
     if user.pass("editor") {
@@ -1788,7 +1857,7 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
     };
     let mut cat_html = String::new();
     if kind == "post" {
-        let selected: Vec<i64> = existing.as_ref().map(|p| p.categories.iter().map(|c| c.mid).collect()).unwrap_or_default();
+        let selected: Vec<i64> = shown.map(|p| p.categories.iter().map(|c| c.mid).collect()).unwrap_or_default();
         cat_html.push_str("<section class=\"typecho-post-option category-option\"><label class=\"typecho-label\">分类</label><ul>");
         for c in &site.categories {
             let checked = if selected.contains(&c.mid) { " checked" } else { "" };
@@ -1800,8 +1869,7 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
         }
         cat_html.push_str("</ul></section>");
     }
-    let tags = existing
-        .as_ref()
+    let tags = shown
         .map(|p| p.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(","))
         .unwrap_or_default();
     let check = |on: bool| if on { " checked" } else { "" };
@@ -1831,8 +1899,11 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
     } else {
         ""
     };
-    let field_rows = if let Some(post) = existing.as_ref() {
-        state.db.fields_for(post.cid).await.unwrap_or_default()
+    let field_rows = if let Some(post) = shown {
+        match state.db.fields_for(post.cid).await {
+            Ok(rows) => rows,
+            Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "字段读取失败"),
+        }
     } else {
         Vec::new()
     };
@@ -1893,6 +1964,7 @@ async fn editor(state: &AppState, headers: &HeaderMap, kind: &str, cid: Option<i
 {cid_field}
 <input type="hidden" name="type" value="{kind}">
 <button type="button" id="btn-preview" class="btn"><i class="i-exlink"></i> {preview_label}</button>
+{discard}
 <button type="submit" name="do" value="save" id="btn-save" class="btn">保存草稿</button>
 <button type="submit" name="do" value="publish" class="btn primary" id="btn-submit">{publish_label}</button>
 {markdown_input}
@@ -1964,7 +2036,7 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
     };
     let form = pairs(body);
     let many = repeated(body);
-    let existing = if let Some(cid) = cid {
+    let mut existing = if let Some(cid) = cid {
         match state.db.content_by_id(cid).await {
             Ok(Some(post)) if user.pass("editor") || post.author_id == user.uid => Some(post),
             Ok(Some(_)) => return plain(StatusCode::FORBIDDEN, "不能编辑这条内容"),
@@ -1973,7 +2045,41 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
     } else {
         None
     };
-    let (mut status, mut password) = resolve_status(&form, &user, existing.as_ref().map(|p| p.status.as_str()).unwrap_or("draft"));
+    if let Some(post) = existing.as_ref() {
+        if is_type_draft(post) && post.parent > 0 {
+            match state.db.content_by_id(post.parent).await {
+                Ok(Some(parent)) if user.pass("editor") || parent.author_id == user.uid => {
+                    existing = Some(parent);
+                }
+                Ok(Some(_)) => return plain(StatusCode::FORBIDDEN, "不能编辑这条内容"),
+                _ => return plain(StatusCode::NOT_FOUND, "内容不存在"),
+            }
+        }
+    }
+    let saving_draft = form.get("do").map(|s| s.as_str()) == Some("save");
+    let original = existing.as_ref().filter(|p| is_published_original(p)).cloned();
+    let revision_id = if let Some(post) = original.as_ref() {
+        match state.db.revision_of_parent(post.cid).await {
+            Ok(id) => id,
+            Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "保存失败"),
+        }
+    } else {
+        None
+    };
+    let source = if let Some(rid) = revision_id {
+        match state.db.content_by_id(rid).await {
+            Ok(Some(draft)) => Some(draft),
+            Ok(None) => existing.clone(),
+            Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "保存失败"),
+        }
+    } else {
+        existing.clone()
+    };
+    let (mut status, mut password) = if saving_draft {
+        ("draft".into(), form.get("password").cloned().unwrap_or_default())
+    } else {
+        resolve_status(&form, &user, existing.as_ref().map(|p| p.status.as_str()).unwrap_or("draft"))
+    };
     if password.is_empty() {
         if let Some(old) = existing.as_ref() {
             if form.get("visibility").is_none() && form.get("password").is_none() {
@@ -1981,25 +2087,25 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
             }
         }
     }
-    if !user.pass("editor") && matches!(status.as_str(), "publish" | "hidden" | "private") {
+    if !saving_draft && !user.pass("editor") && matches!(status.as_str(), "publish" | "hidden" | "private") {
         status = "waiting".into();
     }
     let raw_date = form.get("date").map(|s| s.as_str()).filter(|s| !s.is_empty()).or_else(|| form.get("created").map(|s| s.as_str())).unwrap_or("");
     let created = parse_local(raw_date, site.timezone())
-        .unwrap_or_else(|| existing.as_ref().map(|p| p.created).unwrap_or_else(|| chrono::Utc::now().timestamp()));
+        .unwrap_or_else(|| source.as_ref().map(|p| p.created).unwrap_or_else(|| chrono::Utc::now().timestamp()));
     let categories = if many.contains_key("category[]") {
         many.get("category[]").cloned().unwrap_or_default().iter().filter_map(|n| n.parse().ok()).collect()
     } else {
-        form.get("categories").map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_else(|| existing.as_ref().map(|p| p.categories.iter().map(|c| c.mid).collect()).unwrap_or_default())
+        form.get("categories").map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_else(|| source.as_ref().map(|p| p.categories.iter().map(|c| c.mid).collect()).unwrap_or_default())
     };
     let tags = if form.contains_key("tags") {
         form.get("tags").map(|s| s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default()
     } else {
-        existing.as_ref().map(|p| p.tags.iter().map(|t| t.name.clone()).collect()).unwrap_or_default()
+        source.as_ref().map(|p| p.tags.iter().map(|t| t.name.clone()).collect()).unwrap_or_default()
     };
     let submitted = form.contains_key("do") || form.contains_key("title");
     let allow = |key: &str, old: bool| if submitted { form.contains_key(key) } else { old };
-    let mut text = form.get("text").cloned().unwrap_or_else(|| existing.as_ref().map(|p| p.text.clone()).unwrap_or_default());
+    let mut text = form.get("text").cloned().unwrap_or_else(|| source.as_ref().map(|p| p.text.clone()).unwrap_or_default());
     if form.get("markdown").is_some_and(|v| v != "0") {
         let own = state.db.user_options(user.uid).await.unwrap_or_default();
         if option_flag(&own, "markdown", false) && !text.starts_with("<!--markdown-->") {
@@ -2009,36 +2115,110 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
     if form.get("do").map(|s| s.as_str()) == Some("publish") {
         let _targets = crate::write::trackback_targets(form.get("trackback").map(|s| s.as_str()).unwrap_or(""));
     }
+    let title = form.get("title").cloned().unwrap_or_else(|| source.as_ref().map(|p| p.title.clone()).unwrap_or_else(|| "未命名".into()));
+    let mut slug = form.get("slug").cloned().unwrap_or_else(|| source.as_ref().map(|p| p.slug.clone()).unwrap_or_default());
+    let (target_cid, target_kind, target_parent, attachment_parent, redirect_cid, delete_revision_of) =
+        if let Some(post) = original.as_ref() {
+            if saving_draft {
+                let base = if post.slug.trim().is_empty() {
+                    post.cid.to_string()
+                } else {
+                    post.slug.clone()
+                };
+                slug = format!("@{base}");
+                (
+                    revision_id,
+                    format!("{kind}_draft"),
+                    post.cid,
+                    post.cid,
+                    post.cid,
+                    None,
+                )
+            } else {
+                if let Some(stripped) = slug.strip_prefix('@') {
+                    slug = stripped.to_string();
+                }
+                (Some(post.cid), kind.to_string(), post.parent, post.cid, post.cid, Some(post.cid))
+            }
+        } else if let Some(post) = existing.as_ref() {
+            let next_kind = if saving_draft {
+                if is_type_draft(post) {
+                    post.kind.clone()
+                } else {
+                    post.kind.clone()
+                }
+            } else {
+                kind.to_string()
+            };
+            let next_status_parent = post.parent;
+            (Some(post.cid), next_kind, next_status_parent, post.cid, post.cid, None)
+        } else if saving_draft {
+            (None, format!("{kind}_draft"), 0, 0, 0, None)
+        } else {
+            (None, kind.to_string(), 0, 0, 0, None)
+        };
+    if saving_draft && original.is_some() {
+        status = "draft".into();
+    } else if saving_draft && existing.as_ref().is_some_and(|p| p.status == "draft" || is_type_draft(p)) {
+        status = "draft".into();
+    } else if saving_draft && existing.is_none() {
+        status = "draft".into();
+    }
+    let field_section = many.contains_key("fieldNames[]")
+        || many.contains_key("fieldTypes[]")
+        || many.contains_key("fieldValues[]")
+        || many.contains_key("fieldLoaded[]");
+    let fields = if field_section {
+        if let Some(read_cid) = target_cid {
+            if state.db.fields_for(read_cid).await.is_err() {
+                return plain(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
+            }
+        }
+        let parsed = parse_fields(&many);
+        if let Err(crate::write::SaveError::Invalid(msg)) = crate::write::validate_fields(&parsed) {
+            return plain(StatusCode::BAD_REQUEST, msg);
+        }
+        Some(crate::write::FieldSave {
+            fields: parsed,
+            loaded: many.get("fieldLoaded[]").cloned().unwrap_or_default(),
+            loaded_submitted: many.contains_key("fieldLoaded[]"),
+        })
+    } else {
+        None
+    };
+    let attachments = many.get("attachment[]").map(|ids| {
+        ids.iter().filter_map(|s| s.parse().ok()).collect::<Vec<i64>>()
+    });
     let saved = state
         .db
-        .save_content(&ContentInput {
-            cid: existing.as_ref().map(|p| p.cid),
-            title: form.get("title").cloned().unwrap_or_else(|| existing.as_ref().map(|p| p.title.clone()).unwrap_or_else(|| "未命名".into())),
-            slug: form.get("slug").cloned().unwrap_or_else(|| existing.as_ref().map(|p| p.slug.clone()).unwrap_or_default()),
-            text,
-            created,
-            kind: kind.into(),
-            status,
-            password,
-            allow_comment: allow("allowComment", existing.as_ref().map(|p| p.allow_comment).unwrap_or(true)),
-            allow_ping: allow("allowPing", existing.as_ref().map(|p| p.allow_ping).unwrap_or(true)),
-            allow_feed: allow("allowFeed", existing.as_ref().map(|p| p.allow_feed).unwrap_or(true)),
-            author_id: existing.as_ref().map(|p| p.author_id).unwrap_or(user.uid),
-            parent: 0,
-            sort_order: existing.as_ref().map(|p| p.sort_order).unwrap_or(0),
-            categories,
-            tags,
+        .save_editor(&crate::write::EditorSave {
+            input: ContentInput {
+                cid: target_cid,
+                title,
+                slug,
+                text,
+                created,
+                kind: target_kind,
+                status,
+                password,
+                allow_comment: allow("allowComment", source.as_ref().map(|p| p.allow_comment).unwrap_or(true)),
+                allow_ping: allow("allowPing", source.as_ref().map(|p| p.allow_ping).unwrap_or(true)),
+                allow_feed: allow("allowFeed", source.as_ref().map(|p| p.allow_feed).unwrap_or(true)),
+                author_id: existing.as_ref().map(|p| p.author_id).unwrap_or(user.uid),
+                parent: target_parent,
+                sort_order: existing.as_ref().map(|p| p.sort_order).unwrap_or(0),
+                categories,
+                tags,
+            },
+            fields,
+            attachments,
+            attachment_parent,
+            delete_revision_of,
         })
         .await;
     match saved {
         Ok(id) => {
-            if many.contains_key("fieldNames[]") || many.contains_key("fieldTypes[]") || many.contains_key("fieldValues[]") {
-                let _ = state.db.replace_fields(id, &parse_fields(&many)).await;
-            }
-            if let Some(ids) = many.get("attachment[]") {
-                let ids: Vec<i64> = ids.iter().filter_map(|s| s.parse().ok()).collect();
-                let _ = state.db.attach_files(id, &ids).await;
-            }
+            let id = if redirect_cid > 0 { redirect_cid } else { id };
             let dest = if kind == "page" {
                 format!("/admin/write-page.php?cid={id}")
             } else {
@@ -2046,6 +2226,7 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
             };
             redirect(&dest)
         }
+        Err(crate::write::SaveError::Invalid(msg)) => plain(StatusCode::BAD_REQUEST, msg),
         Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "保存失败"),
     }
 }
@@ -2090,9 +2271,10 @@ async fn media_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, Que
     };
     let action = q.get("do").map(|s| s.as_str()).unwrap_or("");
     if action == "clear" {
-        let rows = state.db.list_contents("attachment", 500).await.unwrap_or_default();
+        let author = if user.pass("editor") { None } else { Some(user.uid) };
+        let rows = state.db.unattached_attachments(author).await.unwrap_or_default();
         let mut n = 0i64;
-        for row in rows.into_iter().filter(|p| p.parent == 0 && (user.pass("editor") || p.author_id == user.uid)) {
+        for row in rows {
             remove_upload_file(&state, &row.text);
             if state.db.delete_content(row.cid).await.is_ok() {
                 n += 1;
@@ -2146,7 +2328,8 @@ async fn content_batch(
     let mark = q.get("status").map(|s| s.as_str()).unwrap_or("");
     for cid in ids {
         let Ok(Some(post)) = state.db.content_by_id(cid).await else { continue };
-        if post.kind != kind && !(kind == "post" && post.kind == "post") {
+        let draft_kind = format!("{kind}_draft");
+        if post.kind != kind && post.kind != draft_kind {
             continue;
         }
         if !user.pass("editor") && post.author_id != user.uid {
@@ -2212,6 +2395,37 @@ async fn delete_kind(state: &AppState, headers: &HeaderMap, cid: i64, back: &str
     }
     let _ = state.db.delete_content(cid).await;
     redirect(back)
+}
+
+async fn discard_draft(state: &AppState, headers: &HeaderMap, kind: &str, cid: i64, back: &str) -> Response {
+    let need_rank = if kind == "page" { "editor" } else { "contributor" };
+    let Ok((_, user, _)) = need(state, headers, need_rank).await else {
+        return redirect_login();
+    };
+    let Ok(Some(post)) = state.db.content_by_id(cid).await else {
+        return redirect(back);
+    };
+    if !user.pass("editor") && post.author_id != user.uid {
+        return plain(StatusCode::FORBIDDEN, "不能编辑这条内容");
+    }
+    let parent = if is_type_draft(&post) && post.parent > 0 {
+        post.parent
+    } else {
+        cid
+    };
+    if state.db.delete_revision_of(parent).await.is_err() {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "删除草稿失败");
+    }
+    let dest = if kind == "page" {
+        format!("/admin/write-page.php?cid={parent}")
+    } else {
+        format!("/admin/write-post.php?cid={parent}")
+    };
+    if state.db.content_by_id(parent).await.ok().flatten().is_some() {
+        redirect(&dest)
+    } else {
+        redirect(back)
+    }
 }
 
 async fn categories(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -2828,38 +3042,35 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
     let Ok((site, user, _)) = need(&state, &headers, "contributor").await else {
         return redirect_login();
     };
-    let rows = state.db.list_comments(500).await.unwrap_or_default();
-    let posts = state.db.list_contents("post", 500).await.unwrap_or_default();
-    let pages = state.db.list_contents("page", 200).await.unwrap_or_default();
-    let mut titles: HashMap<i64, String> = HashMap::new();
-    let mut owners: HashMap<i64, i64> = HashMap::new();
-    for p in posts.iter().chain(pages.iter()) {
-        titles.insert(p.cid, p.title.clone());
-        owners.insert(p.cid, p.author_id);
-    }
     let status = q.get("status").map(|s| s.as_str()).unwrap_or("approved");
     let keywords = q.get("keywords").map(|s| s.as_str()).unwrap_or("");
     let cid = q.get("cid").and_then(|s| s.parse::<i64>().ok());
     let all = q.get("__typecho_all_comments").map(|s| s == "on").unwrap_or(user.pass("editor"));
-    let filtered: Vec<_> = rows
-        .iter()
-        .filter(|c| c.status == status || (status == "approved" && q.get("status").is_none() && c.status == "approved"))
-        .filter(|c| cid.is_none_or(|id| c.cid == id))
-        .filter(|c| {
-            if user.pass("editor") && all {
-                true
-            } else {
-                owners.get(&c.cid).copied().unwrap_or(c.owner_id) == user.uid
-            }
-        })
-        .filter(|c| keywords.is_empty() || title_hit(&c.text, keywords) || title_hit(&c.author, keywords))
-        .collect();
-    let page = q.get("page").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
-    let pages_n = filtered.len().div_ceil(PAGE).max(1);
-    let page = page.min(pages_n);
-    let slice = &filtered[(page - 1) * PAGE..filtered.len().min(page * PAGE)];
-    let waiting = rows.iter().filter(|c| c.status == "waiting").count();
-    let spam = rows.iter().filter(|c| c.status == "spam").count();
+    let author = if user.pass("editor") && all {
+        None
+    } else {
+        Some(user.uid)
+    };
+    let mut page = q.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let filter = crate::write::CommentFilter {
+        status: status.to_string(),
+        cid,
+        author,
+        keywords: keywords.to_string(),
+        page,
+        page_size: PAGE as i64,
+    };
+    let Ok((slice, total)) = state.db.list_comments_page(&filter).await else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
+    };
+    let pages_n = ((total as usize).div_ceil(PAGE)).max(1);
+    if page as usize > pages_n {
+        page = pages_n as i64;
+    }
+    let cids: Vec<i64> = slice.iter().map(|c| c.cid).collect();
+    let titles = state.db.titles_for_cids(&cids).await.unwrap_or_default();
+    let waiting = state.db.count_comments_status("waiting").await.unwrap_or(0) as usize;
+    let spam = state.db.count_comments_status("spam").await.unwrap_or(0) as usize;
     let mut tabs = String::new();
     for (name, label, n) in [("approved", "已通过", 0usize), ("waiting", "待审核", waiting), ("spam", "垃圾", spam)] {
         let current = if status == name { " class=\"current\"" } else { "" };
@@ -2871,7 +3082,7 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
         body_rows.push_str("<tr><td colspan=\"4\"><h6 class=\"typecho-list-table-title\">没有评论</h6></td></tr>");
     }
     for row in slice {
-        let title = titles.get(&row.cid).map(|s| s.as_str()).unwrap_or("文章");
+        let title = titles.get(&row.cid).map(|s| s.0.as_str()).unwrap_or("文章");
         let weak = |name: &str, label: &str| {
             if row.status == name {
                 format!("<span class=\"weak\">{label}</span>")
@@ -2918,7 +3129,7 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
             spam = weak("spam", "垃圾"),
         ));
     }
-    let pager = pager_html(page, pages_n, "/admin/manage-comments.php", &q);
+    let pager = pager_html(page as usize, pages_n, "/admin/manage-comments.php", &q);
     let main = format!(
         r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12 typecho-list">
 <div class="clearfix"><ul class="typecho-option-tabs">{tabs}</ul></div>
@@ -2951,9 +3162,9 @@ async fn comments_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, 
     };
     let action = q.get("do").map(|s| s.as_str()).unwrap_or("");
     if action == "delete-spam" {
-        if let Ok(rows) = state.db.list_comments(1000).await {
-            for row in rows.into_iter().filter(|c| c.status == "spam") {
-                let _ = state.db.delete_comment(row.coid).await;
+        if let Ok(ids) = state.db.spam_comment_ids().await {
+            for coid in ids {
+                let _ = state.db.delete_comment(coid).await;
             }
         }
     } else {
@@ -3532,6 +3743,12 @@ fn custom_fields_html(rows: &[FieldRow]) -> String {
                 _ => row.str_value.clone(),
             };
             body.push_str(&field_row(&row.name, &row.kind, &value, false));
+            if !row.name.is_empty() {
+                body.push_str(&format!(
+                    "<input type=\"hidden\" name=\"fieldLoaded[]\" value=\"{}\">",
+                    html_escape(&row.name)
+                ));
+            }
         }
     }
     format!(
@@ -3600,13 +3817,28 @@ async fn media(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q):
     let Ok((site, user, _)) = need(&state, &headers, "contributor").await else {
         return redirect_login();
     };
-    let rows = state.db.list_contents("attachment", 300).await.unwrap_or_default();
     let keywords = q.get("keywords").map(|s| s.as_str()).unwrap_or("");
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|p| user.pass("editor") || p.author_id == user.uid)
-        .filter(|p| keywords.is_empty() || title_hit(&p.title, keywords))
-        .collect();
+    let author = if user.pass("editor") { None } else { Some(user.uid) };
+    let mut page = q.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let Ok((mut rows, total)) = state
+        .db
+        .list_attachments_page(author, keywords, page, PAGE as i64)
+        .await
+    else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
+    };
+    let pages = ((total as usize).div_ceil(PAGE)).max(1);
+    if page as usize > pages {
+        page = pages as i64;
+        let Ok((again, _)) = state
+            .db
+            .list_attachments_page(author, keywords, page, PAGE as i64)
+            .await
+        else {
+            return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
+        };
+        rows = again;
+    }
     let mut body_rows = String::new();
     if rows.is_empty() {
         body_rows.push_str("<tr><td colspan=\"6\"><h6 class=\"typecho-list-table-title\">没有任何文件</h6></td></tr>");
@@ -3637,6 +3869,7 @@ async fn media(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q):
     } else {
         "<a href=\"/admin/manage-medias.php\">&laquo; 取消筛选</a>".into()
     };
+    let pager = pager_html(page as usize, pages, "/admin/manage-medias.php", &q);
     let main = format!(
         r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12">
 {flash}
@@ -3653,6 +3886,7 @@ async fn media(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q):
 <colgroup><col width="20" class="kit-hidden-mb"><col width="6%" class="kit-hidden-mb"><col width="30%"><col width="" class="kit-hidden-mb"><col width="30%" class="kit-hidden-mb"><col width="16%"></colgroup>
 <thead><tr><th class="kit-hidden-mb"></th><th class="kit-hidden-mb"></th><th>文件名</th><th class="kit-hidden-mb">上传者</th><th class="kit-hidden-mb">所属文章</th><th>发布日期</th></tr></thead>
 <tbody>{body_rows}</tbody></table></div></form>
+<div class="typecho-list-operate clearfix">{pager}</div>
 </div></div>"#,
         flash = flash_html(&q),
         kw = html_escape(keywords),
@@ -3991,18 +4225,14 @@ async fn attachment_parent_cell(state: &AppState, parent: i64) -> String {
 }
 
 async fn attachment_tab(state: &AppState, user: &SessionUser, cid: Option<i64>) -> (String, usize) {
-    let rows = state.db.list_contents("attachment", 300).await.unwrap_or_default();
-    let files: Vec<_> = if let Some(cid) = cid {
-        let mut rows: Vec<_> = rows.into_iter().filter(|p| p.parent == cid).collect();
-        rows.sort_by_key(|p| p.created);
-        rows
+    let files = if let Some(cid) = cid {
+        state.db.attachments_for_parent(cid).await.unwrap_or_default()
     } else {
-        let mut rows: Vec<_> = rows
-            .into_iter()
-            .filter(|p| p.parent == 0 && p.author_id == user.uid)
-            .collect();
-        rows.sort_by_key(|p| std::cmp::Reverse(p.created));
-        rows
+        state
+            .db
+            .unattached_attachments(Some(user.uid))
+            .await
+            .unwrap_or_default()
     };
     let mut items = String::new();
     let mut count = 0usize;
