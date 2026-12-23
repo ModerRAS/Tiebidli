@@ -329,7 +329,7 @@ async fn save_post(
     if !user.pass("contributor") {
         return Err(fault(403, "没有写权限"));
     }
-    let existing = if let Some(cid) = cid {
+    let mut existing = if let Some(cid) = cid {
         match db.content_by_id(cid).await.map_err(|e| fault(500, &e.to_string()))? {
             Some(post) => {
                 if let Err((code, msg)) = ensure_write(user, &post) {
@@ -386,19 +386,55 @@ async fn save_post(
     if !user.pass("editor") && status == "publish" {
         status = "waiting".into();
     }
+    // 对已发布原文的附属修订稿：发布/改状态时直接更新原文（保留原 cid），完成后删除修订稿，
+    // 不能把 parent>0 的 *_draft 直接改成第二篇 post/page。保持 draft 时仍更新修订稿本身。
+    let mut revision_parent: Option<i64> = None;
+    if status != "draft" {
+        if let Some(rev) = existing
+            .as_ref()
+            .filter(|p| matches!(p.kind.as_str(), "post_draft" | "page_draft") && p.parent > 0)
+        {
+            let parent_id = rev.parent;
+            let target = db
+                .content_by_id(parent_id)
+                .await
+                .map_err(|e| fault(500, &e.to_string()))?
+                .ok_or_else(|| fault(404, "内容不存在"))?;
+            if let Err((code, msg)) = ensure_write(user, &target) {
+                return Err(fault(code, &msg));
+            }
+            revision_parent = Some(parent_id);
+            existing = Some(target);
+        }
+    }
     let created = content
         .get("dateCreated")
         .and_then(|v| parse_date(&v.as_str()))
         .unwrap_or_else(|| existing.as_ref().map(|p| p.created).unwrap_or(now));
-    let categories = category_ids(db, content).await?;
-    let tags = content
-        .get("mt_keywords")
-        .map(|v| v.as_str())
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
+    // XML-RPC 是部分更新：请求未带 categories / mt_keywords 时保留原有分类/标签。
+    let categories = if content.get("categories").is_some() {
+        category_ids(db, content).await?
+    } else {
+        existing
+            .as_ref()
+            .map(|p| p.categories.iter().map(|c| c.mid).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let tags = if content.get("mt_keywords").is_some() {
+        content
+            .get("mt_keywords")
+            .map(|v| v.as_str())
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        existing
+            .as_ref()
+            .map(|p| p.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
     let allow_comment = flag_or(
         content.get("mt_allow_comments"),
         existing.as_ref().map(|p| p.allow_comment).unwrap_or(true),
@@ -441,6 +477,9 @@ async fn save_post(
         })
         .await
         .map_err(|e| fault(500, &e.to_string()))?;
+    if let Some(parent_id) = revision_parent {
+        let _ = db.delete_revision_of(parent_id).await;
+    }
     Ok(cid)
 }
 

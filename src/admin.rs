@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 const PAGE: usize = 20;
 
+/// 串行化后台保存与丢弃草稿：避免同一原文并发保存创建多条修订稿，或保存与发布互相踩踏。
+static SAVE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 tokio::task_local! {
     static PAGE_URL: String;
 }
@@ -408,9 +411,24 @@ async fn access_console(
     if !plugins::is_active(&site, "Access") {
         return error_to("/admin/plugins.php", "请先启用 Access 插件");
     }
-    if !crate::access::table_exists(&state.db).await || !crate::access::views_column_exists(&state.db).await {
-        let main = r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12"><p>Access 已启用，但缺少访问日志表或 contents.views 列。请重新启用 Access。本页不会改表。</p></div></div>"#;
-        return layout(&site, &user, "access", "访问统计", None, "container", main);
+    let missing_cols = crate::access::missing_columns(&state.db).await;
+    let missing_views = !crate::access::views_column_exists(&state.db).await;
+    if !missing_cols.is_empty() || missing_views {
+        let mut parts = Vec::new();
+        if !missing_cols.is_empty() {
+            parts.push(format!(
+                "access_log 缺少列：{}",
+                html_escape(&missing_cols.join(", "))
+            ));
+        }
+        if missing_views {
+            parts.push("contents 缺少 views 列".to_string());
+        }
+        let main = format!(
+            r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12"><p>Access 已启用，但结构不完整：{}。请修复后重新启用 Access；本页不会改表，读者请求也不会自动补列。</p></div></div>"#,
+            parts.join("；")
+        );
+        return layout(&site, &user, "access", "访问统计", None, "container", &main);
     }
     let page_size = plugins::plugin_setting(&site, "Access", "pageSize", "10")
         .parse::<i64>()
@@ -2038,6 +2056,7 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
     let Ok((site, user, _)) = need(state, headers, need_rank).await else {
         return redirect_login();
     };
+    let _save_guard = SAVE_SERIAL.lock().await;
     let form = pairs(body);
     let many = repeated(body);
     let mut existing = if let Some(cid) = cid {
@@ -2218,6 +2237,8 @@ async fn save_kind(state: &AppState, headers: &HeaderMap, kind: &str, cid: Optio
             attachments,
             attachment_parent,
             delete_revision_of,
+            actor_uid: user.uid,
+            actor_is_editor: user.pass("editor"),
         })
         .await;
     match saved {
@@ -2406,6 +2427,7 @@ async fn discard_draft(state: &AppState, headers: &HeaderMap, kind: &str, cid: i
     let Ok((_, user, _)) = need(state, headers, need_rank).await else {
         return redirect_login();
     };
+    let _save_guard = SAVE_SERIAL.lock().await;
     let Ok(Some(post)) = state.db.content_by_id(cid).await else {
         return redirect(back);
     };
@@ -3056,7 +3078,7 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
         Some(user.uid)
     };
     let mut page = q.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let filter = crate::write::CommentFilter {
+    let mut filter = crate::write::CommentFilter {
         status: status.to_string(),
         cid,
         author,
@@ -3064,12 +3086,17 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
         page,
         page_size: PAGE as i64,
     };
-    let Ok((slice, total)) = state.db.list_comments_page(&filter).await else {
+    let Ok((mut slice, total)) = state.db.list_comments_page(&filter).await else {
         return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败");
     };
     let pages_n = ((total as usize).div_ceil(PAGE)).max(1);
     if page as usize > pages_n {
         page = pages_n as i64;
+        filter.page = page;
+        match state.db.list_comments_page(&filter).await {
+            Ok((clamped, _)) => slice = clamped,
+            Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取失败"),
+        }
     }
     let cids: Vec<i64> = slice.iter().map(|c| c.cid).collect();
     let titles = state.db.titles_for_cids(&cids).await.unwrap_or_default();
@@ -3161,20 +3188,25 @@ async fn comments(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(
 }
 
 async fn comments_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: String) -> Response {
-    let Ok((_, _, _)) = need(&state, &headers, "contributor").await else {
+    let Ok((_, user, _)) = need(&state, &headers, "contributor").await else {
         return redirect_login();
     };
     let action = q.get("do").map(|s| s.as_str()).unwrap_or("");
     if action == "delete-spam" {
-        if let Ok(ids) = state.db.spam_comment_ids().await {
-            for coid in ids {
-                let _ = state.db.delete_comment(coid).await;
+        // 清空垃圾评论是全站操作，只允许编辑及以上。
+        if user.pass("editor") {
+            if let Ok(ids) = state.db.spam_comment_ids().await {
+                for coid in ids {
+                    let _ = state.db.delete_comment(coid).await;
+                }
             }
         }
     } else {
         for coid in repeated(&body).get("coid[]").cloned().unwrap_or_default() {
             if let Ok(coid) = coid.parse::<i64>() {
-                apply_comment(&state, coid, action).await;
+                if comment_action_allowed(&state, &user, coid).await {
+                    apply_comment(&state, coid, action).await;
+                }
             }
         }
     }
@@ -3182,11 +3214,13 @@ async fn comments_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, 
 }
 
 async fn comment_get_act(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Ok((_, _, _)) = need(&state, &headers, "contributor").await else {
+    let Ok((_, user, _)) = need(&state, &headers, "contributor").await else {
         return redirect_login();
     };
     if let Some(coid) = q.get("coid").and_then(|s| s.parse().ok()) {
-        apply_comment(&state, coid, q.get("do").map(|s| s.as_str()).unwrap_or("")).await;
+        if comment_action_allowed(&state, &user, coid).await {
+            apply_comment(&state, coid, q.get("do").map(|s| s.as_str()).unwrap_or("")).await;
+        }
     }
     let status = q.get("status").map(|s| s.as_str()).unwrap_or("");
     if status.is_empty() {
@@ -3197,9 +3231,12 @@ async fn comment_get_act(State(state): State<Arc<AppState>>, headers: HeaderMap,
 }
 
 async fn comment_act(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(coid): Path<i64>, body: String) -> Response {
-    let Ok((_, _, _)) = need(&state, &headers, "contributor").await else {
+    let Ok((_, user, _)) = need(&state, &headers, "contributor").await else {
         return redirect_login();
     };
+    if !comment_action_allowed(&state, &user, coid).await {
+        return redirect("/admin/manage-comments.php");
+    }
     let form = pairs(&body);
     let act = form.get("act").map(|s| s.as_str()).or_else(|| form.get("do").map(|s| s.as_str())).unwrap_or("");
     apply_comment(&state, coid, act).await;
@@ -3286,6 +3323,16 @@ async fn comment_reply(
 
 fn comment_writable(user: &SessionUser, owner_id: i64) -> bool {
     user.pass("editor") || owner_id == user.uid
+}
+
+async fn comment_action_allowed(state: &AppState, user: &SessionUser, coid: i64) -> bool {
+    state
+        .db
+        .comment_by_coid(coid)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|row| comment_writable(user, row.owner_id))
 }
 
 fn comment_json(success: i32, content: &str, message: &str) -> Response {
@@ -4123,15 +4170,29 @@ async fn media_replace(state: &AppState, headers: &HeaderMap, cid: i64, mut mult
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // 先留住旧文件内容：数据库元数据更新失败时恢复文件，避免磁盘与数据库不一致。
+    let old_bytes = std::fs::read(&path).ok();
     if std::fs::write(&path, &bytes).is_err() {
         return error_to(&format!("/admin/media.php?cid={cid}"), "上传出现错误");
     }
     file.size = bytes.len() as i64;
     let text = crate::write::serialize_attachment(&file);
-    let _ = state
+    if state
         .db
         .update_attachment_fields(cid, &post.title, &post.slug, &text)
-        .await;
+        .await
+        .is_err()
+    {
+        match old_bytes {
+            Some(old) => {
+                let _ = std::fs::write(&path, &old);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        return error_to(&format!("/admin/media.php?cid={cid}"), "文件替换失败，已恢复原文件");
+    }
     notice_to(&format!("/admin/media.php?cid={cid}"), &format!("文件 {} 已经替换", file.name))
 }
 

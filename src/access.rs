@@ -79,6 +79,43 @@ pub fn create_index_sql(dialect: &Dialect, prefix: &str, name: &str, cols: &str)
     }
 }
 
+/// access_log 写入与统计需要的全部列。
+pub const LOG_COLUMNS: &[&str] = &[
+    "id",
+    "ua",
+    "browser_id",
+    "browser_version",
+    "os_id",
+    "os_version",
+    "url",
+    "path",
+    "query_string",
+    "ip",
+    "entrypoint",
+    "entrypoint_domain",
+    "referer",
+    "referer_domain",
+    "time",
+    "content_id",
+    "meta_id",
+    "robot",
+    "robot_id",
+    "robot_version",
+];
+
+/// 列出 access_log 缺失的列（表不存在时返回全部列）；只读探测，不改表。
+pub async fn missing_columns(db: &Db) -> Vec<&'static str> {
+    let table = db.table("access_log");
+    let mut missing = Vec::new();
+    for col in LOG_COLUMNS {
+        let probe = format!("SELECT {col} FROM {table} LIMIT 1");
+        if sqlx::query(&probe).fetch_optional(&db.pool).await.is_err() {
+            missing.push(*col);
+        }
+    }
+    missing
+}
+
 /// 激活时确保日志表存在（SQLite/MySQL 方言分支）。
 pub async fn ensure_table(db: &Db) -> Result<(), sqlx::Error> {
     let t = db.table("access_log");
@@ -95,6 +132,13 @@ pub async fn ensure_table(db: &Db) -> Result<(), sqlx::Error> {
         sqlx::query(&create_index_sql(&db.dialect, &db.prefix, name, cols))
             .execute(&db.pool)
             .await?;
+    }
+    let missing = missing_columns(db).await;
+    if !missing.is_empty() {
+        return Err(sqlx::Error::Protocol(format!(
+            "access_log 缺少列: {}",
+            missing.join(", ")
+        )));
     }
     Ok(())
 }

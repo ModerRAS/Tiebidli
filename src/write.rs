@@ -578,8 +578,10 @@ impl Db {
     }
 
     pub async fn fields_for(&self, cid: i64) -> Result<Vec<FieldRow>, sqlx::Error> {
+        // MySQL 的 CAST 目标类型没有 TEXT（SQLite 才有），必须按方言选择。
+        let cast = float_cast(&self.dialect);
         let sql = format!(
-            "SELECT name, type, str_value, int_value, CAST(float_value AS TEXT) AS float_text \
+            "SELECT name, type, str_value, int_value, {cast} AS float_text \
              FROM {} WHERE cid = ? ORDER BY name ASC",
             self.table("fields")
         );
@@ -1084,9 +1086,16 @@ impl Db {
             } else {
                 cid
             };
-            attach_files_tx(self, &mut tx, parent, ids)
-                .await
-                .map_err(SaveError::Db)?;
+            attach_files_tx(
+                self,
+                &mut tx,
+                parent,
+                ids,
+                save.actor_uid,
+                save.actor_is_editor,
+            )
+            .await
+            .map_err(SaveError::Db)?;
         }
         if let Some(parent) = save.delete_revision_of {
             delete_revision_tx(self, &mut tx, parent)
@@ -1381,6 +1390,8 @@ pub struct EditorSave {
     pub attachments: Option<Vec<i64>>,
     pub attachment_parent: i64,
     pub delete_revision_of: Option<i64>,
+    pub actor_uid: i64,
+    pub actor_is_editor: bool,
 }
 
 pub struct FieldSave {
@@ -1740,15 +1751,13 @@ pub fn trackback_targets(raw: &str) -> Vec<String> {
     out
 }
 
+/// 字段名沿用 Typecho 的宽松规则：非空、不超过 150 字符、不含控制字符。
+/// 允许旧库中已经存在的连字符/点/中文等名称，避免编辑标题时误拒整篇保存。
 pub fn field_name_ok(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    let name = name.trim();
+    !name.is_empty()
+        && name.chars().count() <= 150
+        && !name.chars().any(|c| c.is_control())
 }
 
 async fn count_where(db: &Db, sql: &str, uid: i64) -> Result<i64, sqlx::Error> {
@@ -1759,9 +1768,46 @@ async fn count_where(db: &Db, sql: &str, uid: i64) -> Result<i64, sqlx::Error> {
         .unwrap_or(0))
 }
 
+fn float_cast(dialect: &crate::db::Dialect) -> &'static str {
+    match dialect {
+        crate::db::Dialect::Mysql => "CAST(float_value AS CHAR)",
+        crate::db::Dialect::Sqlite => "CAST(float_value AS TEXT)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::trackback_targets;
+    use super::{field_name_ok, float_cast, like_pattern, trackback_targets};
+
+    #[test]
+    fn float_cast_uses_real_mysql_target_type() {
+        assert_eq!(
+            float_cast(&crate::db::Dialect::Mysql),
+            "CAST(float_value AS CHAR)"
+        );
+        assert_eq!(
+            float_cast(&crate::db::Dialect::Sqlite),
+            "CAST(float_value AS TEXT)"
+        );
+    }
+
+    #[test]
+    fn field_names_allow_legacy_typecho_names() {
+        for ok in ["title", "seo-title", "a.b", "封面", "_x1", "A B"] {
+            assert!(field_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "   ", "a\nb", "a\0b"] {
+            assert!(!field_name_ok(bad), "{bad:?}");
+        }
+        let too_long = "a".repeat(151);
+        assert!(!field_name_ok(&too_long));
+    }
+
+    #[test]
+    fn like_pattern_escapes_with_exclamation_not_mysql_backslash() {
+        assert_eq!(like_pattern("50%_a!b"), "%50!%!_a!!b%");
+        assert!(!like_pattern("_").contains('\\'));
+    }
 
     #[test]
     fn trackback_keeps_unique_http_lines() {
@@ -1804,7 +1850,7 @@ async fn save_content_tx(
              allowFeed = ?, parent = ? WHERE cid = ?",
             db.table("contents")
         );
-        sqlx::query(&sql)
+        let done = sqlx::query(&sql)
             .bind(&title)
             .bind(trunc(&input.slug, 150))
             .bind(input.created)
@@ -1822,6 +1868,9 @@ async fn save_content_tx(
             .bind(cid)
             .execute(&mut **tx)
             .await?;
+        if done.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
         cid
     } else {
         let sql = format!(
@@ -2089,6 +2138,7 @@ async fn apply_fields_tx(
     loaded_submitted: bool,
 ) -> Result<(), SaveError> {
     validate_fields(fields)?;
+    let mysql = db.dialect == crate::db::Dialect::Mysql;
     let mut kept = Vec::new();
     for field in fields {
         let name = field.name.trim();
@@ -2114,29 +2164,56 @@ async fn apply_fields_tx(
             "json" => (Some(field.value.trim().to_string()), 0, 0.0),
             _ => (Some(field.value.clone()), 0, 0.0),
         };
-        let exists_sql = format!(
-            "SELECT name FROM {} WHERE cid = ? AND name = ? LIMIT 1",
-            db.table("fields")
-        );
+        // MySQL 默认排序规则大小写不敏感：命中原字段后用 SET name 规范大小写，
+        // 避免后续按精确大小写判断“已删除”时把刚更新的字段删掉。
+        let exists_sql = if mysql {
+            format!(
+                "SELECT name FROM {} WHERE cid = ? AND LOWER(name) = LOWER(?) LIMIT 1",
+                db.table("fields")
+            )
+        } else {
+            format!(
+                "SELECT name FROM {} WHERE cid = ? AND name = ? LIMIT 1",
+                db.table("fields")
+            )
+        };
         let exists = sqlx::query(&exists_sql)
             .bind(cid)
             .bind(name)
             .fetch_optional(&mut **tx)
             .await?;
-        if exists.is_some() {
-            let sql = format!(
-                "UPDATE {} SET type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
-                db.table("fields")
-            );
-            sqlx::query(&sql)
-                .bind(kind)
-                .bind(str_value)
-                .bind(int_value)
-                .bind(float_value)
-                .bind(cid)
-                .bind(name)
-                .execute(&mut **tx)
-                .await?;
+        if let Some(row) = exists {
+            let stored_name = col_str(&row, "name");
+            if mysql {
+                let sql = format!(
+                    "UPDATE {} SET name = ?, type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
+                    db.table("fields")
+                );
+                sqlx::query(&sql)
+                    .bind(trunc(name, 150))
+                    .bind(kind)
+                    .bind(str_value)
+                    .bind(int_value)
+                    .bind(float_value)
+                    .bind(cid)
+                    .bind(&stored_name)
+                    .execute(&mut **tx)
+                    .await?;
+            } else {
+                let sql = format!(
+                    "UPDATE {} SET type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
+                    db.table("fields")
+                );
+                sqlx::query(&sql)
+                    .bind(kind)
+                    .bind(str_value)
+                    .bind(int_value)
+                    .bind(float_value)
+                    .bind(cid)
+                    .bind(name)
+                    .execute(&mut **tx)
+                    .await?;
+            }
         } else {
             let sql = format!(
                 "INSERT INTO {} (cid, name, type, str_value, int_value, float_value) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2155,7 +2232,12 @@ async fn apply_fields_tx(
     }
     if loaded_submitted {
         for name in loaded {
-            if kept.iter().any(|kept_name| kept_name == name) {
+            let still_kept = if mysql {
+                kept.iter().any(|kept_name| kept_name.eq_ignore_ascii_case(name))
+            } else {
+                kept.iter().any(|kept_name| kept_name == name)
+            };
+            if still_kept {
                 continue;
             }
             let sql = format!(
@@ -2177,19 +2259,43 @@ async fn attach_files_tx(
     tx: &mut WriteTx<'_>,
     parent: i64,
     ids: &[i64],
+    actor_uid: i64,
+    actor_is_editor: bool,
 ) -> Result<(), sqlx::Error> {
     let order = db.order_col();
     for (index, cid) in ids.iter().enumerate() {
-        let sql = format!(
-            "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment'",
-            db.table("contents")
-        );
-        sqlx::query(&sql)
-            .bind(parent)
-            .bind((index as i64) + 1)
-            .bind(cid)
-            .execute(&mut **tx)
-            .await?;
+        // 非编辑只能挂自己的、尚未归档或已属于本文的附件；越权/不存在让整个保存回滚。
+        if actor_is_editor {
+            let sql = format!(
+                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment'",
+                db.table("contents")
+            );
+            let done = sqlx::query(&sql)
+                .bind(parent)
+                .bind((index as i64) + 1)
+                .bind(cid)
+                .execute(&mut **tx)
+                .await?;
+            if done.rows_affected() == 0 {
+                return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
+            }
+        } else {
+            let sql = format!(
+                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment' AND authorId = ? AND (parent = 0 OR parent = ?)",
+                db.table("contents")
+            );
+            let done = sqlx::query(&sql)
+                .bind(parent)
+                .bind((index as i64) + 1)
+                .bind(cid)
+                .bind(actor_uid)
+                .bind(parent)
+                .execute(&mut **tx)
+                .await?;
+            if done.rows_affected() == 0 {
+                return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
+            }
+        }
     }
     Ok(())
 }
@@ -2268,7 +2374,7 @@ fn comment_where(filter: &CommentFilter) -> (String, Vec<SqlBind>) {
             if i > 0 {
                 sql.push_str(" AND ");
             }
-            sql.push_str("LOWER(c.text) LIKE ? ESCAPE '\\'");
+            sql.push_str("LOWER(c.text) LIKE ? ESCAPE '!'");
             binds.push(SqlBind::Text(like_pattern(word)));
         }
         sql.push_str(") OR (");
@@ -2276,7 +2382,7 @@ fn comment_where(filter: &CommentFilter) -> (String, Vec<SqlBind>) {
             if i > 0 {
                 sql.push_str(" AND ");
             }
-            sql.push_str("LOWER(c.author) LIKE ? ESCAPE '\\'");
+            sql.push_str("LOWER(c.author) LIKE ? ESCAPE '!'");
             binds.push(SqlBind::Text(like_pattern(word)));
         }
         sql.push_str("))");
@@ -2286,7 +2392,7 @@ fn comment_where(filter: &CommentFilter) -> (String, Vec<SqlBind>) {
 
 fn push_keywords(sql: &mut String, binds: &mut Vec<SqlBind>, column: &str, keywords: &str) {
     for word in keywords.split_whitespace() {
-        sql.push_str(&format!(" AND LOWER({column}) LIKE ? ESCAPE '\\'"));
+        sql.push_str(&format!(" AND LOWER({column}) LIKE ? ESCAPE '!'"));
         binds.push(SqlBind::Text(like_pattern(word)));
     }
 }
@@ -2294,8 +2400,8 @@ fn push_keywords(sql: &mut String, binds: &mut Vec<SqlBind>, column: &str, keywo
 fn like_pattern(word: &str) -> String {
     let mut out = String::from("%");
     for ch in word.to_lowercase().chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
+        if matches!(ch, '%' | '_' | '!') {
+            out.push('!');
         }
         out.push(ch);
     }

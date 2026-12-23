@@ -19,7 +19,10 @@ async fn boot() -> (axum::Router, Db) {
         std::process::id(),
     ));
     let _ = std::fs::remove_file(&path);
-    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        path.display().to_string().replace(std::path::MAIN_SEPARATOR, "/")
+    );
     let mut cfg = Config::for_test(&url);
     let uploads = path.with_extension("uploads");
     std::fs::create_dir_all(&uploads).expect("uploads");
@@ -1002,6 +1005,100 @@ async fn access_missing_schema_still_serves_and_drop_follows_isdrop() {
     assert_eq!(
         scalar_i64(&db, r#"SELECT views FROM "typecho_contents" WHERE cid = 10"#).await,
         6
+    );
+}
+
+#[tokio::test]
+async fn access_partial_log_schema_refuses_activation() {
+    let (app, db) = boot().await;
+    let cookie = login(&app).await;
+    // 既有半残日志表：索引会用到的列都在、缺 ua 等写入列。
+    sqlx::query(
+        r#"CREATE TABLE "typecho_access_log" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT, "time" INTEGER, "path" TEXT,
+            "content_id" INTEGER, "meta_id" INTEGER, "url" TEXT, "ip" INTEGER
+        )"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let missing = tiebidli::access::missing_columns(&db).await;
+    assert!(missing.contains(&"ua"), "{missing:?}");
+    assert!(tiebidli::access::ensure_table(&db).await.is_err());
+    let (status, _, _) = authed(
+        &app,
+        &db,
+        "GET",
+        "/action/plugins-edit?activate=Access",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    let plugins: Option<String> =
+        sqlx::query_scalar(r#"SELECT value FROM "typecho_options" WHERE name = 'plugins'"#)
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(
+        !plugins.as_deref().unwrap_or("").contains("Access"),
+        "Access 不应在结构不完整时标记为已启用: {plugins:?}"
+    );
+    // 读者仍能打开文章，且请求不会偷偷修表。
+    let (status, body) = get(&app, "/archives/10/").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(tiebidli::access::missing_columns(&db).await.len(), missing.len());
+}
+
+#[tokio::test]
+async fn save_editor_rejects_foreign_attachment_and_rolls_back() {
+    let (_app, db) = boot().await;
+    sqlx::query(
+        r#"INSERT INTO "typecho_contents"
+        ("cid","title","slug","created","modified","text","order","authorId","template","type","status","password","commentsNum","allowComment","allowPing","allowFeed","parent")
+        VALUES (77, '外人的图', 'foreign-att', 1700000000, 1700000000, 'x', 0, 1, NULL, 'attachment', 'publish', '', 0, '1', '1', '1', 0)"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let before = scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents""#).await;
+    let save = tiebidli::write::EditorSave {
+        input: tiebidli::write::ContentInput {
+            cid: None,
+            title: "偷挂附件的文章".into(),
+            slug: "steal-att".into(),
+            text: "正文".into(),
+            created: 1_700_000_000,
+            kind: "post".into(),
+            status: "publish".into(),
+            password: String::new(),
+            allow_comment: true,
+            allow_ping: true,
+            allow_feed: true,
+            author_id: 2,
+            parent: 0,
+            sort_order: 0,
+            categories: Vec::new(),
+            tags: Vec::new(),
+        },
+        fields: None,
+        attachments: Some(vec![77]),
+        attachment_parent: 0,
+        delete_revision_of: None,
+        actor_uid: 2,
+        actor_is_editor: false,
+    };
+    assert!(db.save_editor(&save).await.is_err());
+    assert_eq!(
+        scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents""#).await,
+        before,
+        "失败事务应回滚新建文章"
+    );
+    assert_eq!(
+        scalar_i64(&db, r#"SELECT parent FROM "typecho_contents" WHERE cid = 77"#).await,
+        0,
+        "他人的附件 parent 不应被改动"
     );
 }
 
