@@ -158,7 +158,6 @@ pub async fn cross_stream_json(
 ) -> Value {
     let stars = crate::stars::comment_stars(db, post.cid).await;
     let markdown = chrome.site.flag("commentsMarkdown", false);
-    let logged = chrome.viewer_uid != 0;
     let mut stream: Vec<&Comment> = comments.iter().filter(|c| c.author_id != 0).collect();
     // 最新在上：按 created/coid 降序（comments_for 是 ASC，展示侧反转）。
     stream.sort_by(|a, b| (b.created, b.coid).cmp(&(a.created, a.coid)));
@@ -167,6 +166,7 @@ pub async fn cross_stream_json(
         .map(|c| {
             let can_edit = chrome.viewer_uid != 0
                 && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor);
+            let can_see_secret = can_edit;
             let (edit_url, delete_url) = if can_edit {
                 let edit_token = crate::auth::security_token(
                     chrome.site.get("secret"),
@@ -201,9 +201,10 @@ pub async fn cross_stream_json(
                 "agent": short_agent(&c.agent),
                 "date": text::format_php_date(chrome.site.get_or("commentDateFormat", "Y-m-d H:i"), c.created, chrome.site.timezone()),
                 "iso": text::iso8601(c.created, chrome.site.timezone()),
-                "html": cross_body_html(&c.text, markdown, logged),
+                "html": cross_body_html(&c.text, markdown, can_see_secret),
                 "stars": stars.get(&c.coid).copied().unwrap_or(0),
-                "text": c.text,
+                // 原文只给可编辑者回填表单；匿名/其他读者不能拿到 [secret] 原文。
+                "text": if can_edit { Value::String(c.text.clone()) } else { Value::Null },
                 "edit_url": edit_url,
                 "delete_url": delete_url,
             })
@@ -589,7 +590,14 @@ fn push_comment(
         id = c.coid,
         iso = html_escape(&text::iso8601(c.created, chrome.site.timezone())),
         when = html_escape(&when),
-        body = text::render_comment_html(&c.text, markdown),
+        body = if c.text.contains("[secret]")
+            && !(chrome.viewer_uid != 0
+                && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor))
+        {
+            "<p>此条为私密说说，仅发布者可见</p>".to_string()
+        } else {
+            text::render_comment_html(&c.text.replace("[secret]", "").replace("[/secret]", ""), markdown)
+        },
     ));
     if let Some(list) = children.get(&c.coid) {
         html.push_str("<div class=\"comment-children\" itemprop=\"discusses\"><ol class=\"comment-list\">");
@@ -610,20 +618,30 @@ fn short_agent(agent: &str) -> String {
     text::truncate_chars(&a.replace(['\r', '\n', '\t'], " "), 24)
 }
 
-/// 说说正文：`[secret]…[/secret]` 仅登录可见，否则占位。
-fn cross_body_html(raw: &str, markdown: bool, logged: bool) -> String {
+/// 说说正文：`[secret]…[/secret]` 仅作者本人/编辑可见；对其他读者整条按私密占位（fail-closed）。
+fn cross_body_html(raw: &str, markdown: bool, can_see_secret: bool) -> String {
     let (start, end) = ("[secret]", "[/secret]");
-    if let Some(i) = raw.find(start) {
-        let after = &raw[i + start.len()..];
-        if let Some(rel) = after.find(end) {
-            let inner = &after[..rel];
-            if logged {
-                return text::render_comment_html(inner, markdown);
-            }
+    if raw.contains(start) {
+        if !can_see_secret {
             return "<p>此条为私密说说，仅发布者可见</p>".to_string();
         }
+        // 有权限的读者看到完整正文：去掉标记，保留前后文和多段私密内容。
+        let cleaned = raw.replace(start, "").replace(end, "");
+        return text::render_comment_html(&cleaned, markdown);
     }
     text::render_comment_html(raw, markdown)
+}
+
+/// 公开侧栏摘要：含私密标记的评论对非作者/非编辑只显示占位。
+fn public_comment_excerpt(chrome: &Chrome<'_>, c: &Comment) -> String {
+    if c.text.contains("[secret]") {
+        let allowed = chrome.viewer_uid != 0
+            && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor);
+        if !allowed {
+            return "此条为私密说说，仅发布者可见".to_string();
+        }
+    }
+    text::truncate_chars(&text::plain_text(&c.text), 35)
 }
 
 /// 评论头像（gravatar，同 Typecho 口径；关闭头像或无邮箱时为空）。
@@ -711,7 +729,7 @@ fn shell(
     let recent_comments: Vec<Value> = chrome.recent.iter().map(|(c, p)| {
         let href = format!("{}#comment-{}", links::content_path(site, p), c.coid);
         json!({"author": c.author, "url": href,
-               "excerpt": text::truncate_chars(&text::plain_text(&c.text), 35)})
+               "excerpt": public_comment_excerpt(chrome, c)})
     }).collect();
     // 自定义左侧导航：外观设置 `asideItems`，空配置只剩首页。
     let aside_ctx = crate::themes::parse_aside_items(&site.theme_str("asideItems"));
@@ -886,7 +904,7 @@ fn sidebar_html(chrome: &Chrome<'_>) -> String {
         html.push_str("<section class=\"widget\"><h3 class=\"widget-title\">最近回复</h3><ul class=\"widget-list\">");
         for (comment, post) in chrome.recent {
             let href = format!("{}#comment-{}", links::content_path(site, post), comment.coid);
-            let excerpt = text::truncate_chars(&text::plain_text(&comment.text), 35);
+            let excerpt = public_comment_excerpt(chrome, comment);
             html.push_str(&format!(
                 "<li><a href=\"{}\">{}</a>: {}</li>",
                 html_escape(&href),
@@ -1029,6 +1047,8 @@ mod tests {
         let hidden = cross_body_html("前[secret]秘密[/secret]后", false, false);
         assert!(hidden.contains("私密说说"), "{hidden}");
         assert!(!hidden.contains("秘密"), "{hidden}");
+        let unclosed_anon = cross_body_html("[secret]还没写完的秘密", false, false);
+        assert!(!unclosed_anon.contains("秘密"), "{unclosed_anon}");
         let shown = cross_body_html("[secret]秘密\n第二行[/secret]", true, true);
         assert!(shown.contains("秘密"), "{shown}");
     }

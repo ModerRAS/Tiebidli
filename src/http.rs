@@ -208,15 +208,14 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
             archives.push((year, month, ts));
         }
     }
-    // glass 专属侧栏数据只为启用 glass 外观/模板的站点查询；默认主题不多跑 4 条查询。
-    let glass = site.theme_name() == "glass"
-        || state
-            .cfg
-            .template_dir
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n == "glass")
-            .unwrap_or(false);
+    // glass 专属侧栏数据只在真的加载 glass HTML 模板时查询；只切 options.theme 不改模板，默认主题不多跑查询/不多出块。
+    let glass = state
+        .cfg
+        .template_dir
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n == "glass")
+        .unwrap_or(false);
     let (hot_posts, random_posts, friend_links, stats) = if glass {
         (
             hot_posts(state, &site, now).await,
@@ -1962,7 +1961,9 @@ fn looks_like_email(s: &str) -> bool {
 
 fn looks_like_url(s: &str) -> bool {
     matches!(url::Url::parse(s), Ok(u) if u.scheme() == "http" || u.scheme() == "https")
-        && !s.chars().any(char::is_whitespace)
+        && !s.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '\x60')
+        })
 }
 
 fn xss_ok(s: &str) -> bool {

@@ -948,6 +948,25 @@ async fn cross_edit_authed_flow() {
     .await
     .map(|row| tiebidli::db::col_i64(&row, "coid").unwrap())
     .unwrap_or(1);
+    sqlx::query(
+        r#"INSERT INTO "typecho_comments" ("cid","created","author","authorId","ownerId","mail","url","ip","agent","text","type","status","parent")
+        VALUES (100, 1700000001, '站长', 1, 1, '', '', '127.0.0.1', '', '[secret]机密内容[/secret]', 'comment', 'approved', 0)"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // 评论者 URL 含引号时，glass 模板自动转义，不再作为属性注入。
+    sqlx::query(r#"UPDATE "typecho_comments" SET url = ? WHERE coid = ?"#)
+        .bind("http://x/\"onmouseover=\"alert(1)")
+        .bind(coid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // 匿名访客只能看到私密占位，响应里不能出现原文（含 data-text / JSON 回填）。
+    let (status, anon, _, _) = get(&app, "/cross.html").await;
+    assert_eq!(status, StatusCode::OK, "{anon}");
+    assert!(anon.contains("私密说说"), "{anon}");
+    assert!(!anon.contains("机密内容"), "secret leaked to anonymous: {anon}");
     let cookie = login(&app).await;
     let auth = auth_code(&db).await.unwrap_or_default();
     // 时光机页渲染的是按钮（由 JS 发 POST），不再输出会 403 的 GET 链接。
@@ -961,6 +980,8 @@ async fn cross_edit_authed_flow() {
         assert!(cross.contains(needle), "missing {needle}");
     }
     assert!(!cross.contains("href=\"/action/cross-edit"), "{cross}");
+    assert!(!cross.contains("\"onmouseover=\"alert(1)"), "author_url attribute injection: {cross}");
+    assert!(cross.contains("&quot;onmouseover=&quot;alert(1)"), "author_url should be escaped: {cross}");
     // token 绑定 coid + 动作；拿旧版“绑定 URL”的 token 不能通过。
     let old = tiebidli::auth::security_token(
         "test-secret",

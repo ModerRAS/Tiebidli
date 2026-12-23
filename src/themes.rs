@@ -144,12 +144,18 @@ pub fn parse_aside_items(raw: &str) -> (bool, Vec<AsideItem>) {
             .filter(|v| !v.is_empty())
             .unwrap_or("_self")
             .to_string();
-        let href = value
+        let href_raw = value
             .get("link")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
+        let lower = href_raw.to_ascii_lowercase();
+        let href = if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+            String::new()
+        } else {
+            href_raw
+        };
         items.push(AsideItem { name, href, icon, target });
     }
     (hide_home, items)

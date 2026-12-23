@@ -170,6 +170,16 @@
     // 站点可能部署在子目录：所有动作地址都以 BLOG_URL 为前缀。
     var actionBase = String(TB.BLOG_URL || '').replace(/\/$/, '');
     function starUrl(query) { return actionBase + '/?action=' + query; }
+    // 子目录部署：给服务端生成的根路径动作补上 BLOG_URL 前缀（已是绝对地址/已含前缀时不重复）。
+    function withBase(url) {
+      if (!url) return url;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.indexOf('//') === 0) return url;
+      var base = actionBase;
+      if (!base) return url;
+      var path = base.replace(/^https?:\/\/[^/]+/i, '');
+      if (path && (url === path || url.indexOf(path + '/') === 0 || url.indexOf(path + '?') === 0)) return url;
+      return base + (url.charAt(0) === '/' ? url : '/' + url);
+    }
     function xhrHeaders(extra) {
       var h = { 'X-Requested-With': 'XMLHttpRequest' };
       if (extra) Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
@@ -223,7 +233,7 @@
         if (!next) { alert('内容不能为空'); return; }
         var body = new URLSearchParams();
         body.set('text', next);
-        fetch(el.getAttribute('data-url'), {
+        fetch(withBase(el.getAttribute('data-url')), {
           method: 'POST', credentials: 'same-origin',
           headers: xhrHeaders({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }),
           body: body.toString()
@@ -235,7 +245,7 @@
     document.querySelectorAll('.cross-delete-link').forEach(function (el) {
       el.addEventListener('click', function () {
         if (!window.confirm('确定删除这条说说？')) return;
-        fetch(el.getAttribute('data-url'), {
+        fetch(withBase(el.getAttribute('data-url')), {
           method: 'POST', credentials: 'same-origin', headers: xhrHeaders()
         }).then(crossResult).then(function (j) {
           if (j && j.code === 0) location.reload(); else alert('删除失败');
