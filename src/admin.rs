@@ -925,7 +925,8 @@ async fn themes_edit_action(
             .cloned()
             .unwrap_or_default();
         let logo = form.get("logoUrl").cloned().unwrap_or_default();
-        return match crate::themes::save_theme_config(&state.db, &site, &logo, &posted).await {
+        let aside = form.get("asideItems").cloned().unwrap_or_default();
+        return match crate::themes::save_theme_config(&state.db, &site, &logo, &posted, &aside).await {
             Ok(()) => notice_to("/admin/options-theme.php", "外观设置已经保存"),
             Err(msg) => error_to("/admin/themes.php", msg),
         };
@@ -1106,6 +1107,9 @@ async fn action_dispatch(
     }
     if action == "ajax" {
         return ajax_action(&state, &q, &headers, &body).await;
+    }
+    if action == "cross-edit" {
+        return crate::http::cross_edit_route(&state, &method, &q, &body, &headers).await;
     }
     if !action_allowed(&state, &headers, &q, &body).await {
         return go_back(&headers);
@@ -3442,6 +3446,15 @@ async fn write_preview(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         }
     }
     let recent = state.db.recent_comments(5, now).await.unwrap_or_default();
+    let hot_posts: Vec<Post> = Vec::new();
+    let random_posts: Vec<Post> = Vec::new();
+    let friend_links: Vec<crate::friend_links::FriendLink> = Vec::new();
+    let stats = state.db.stats(now).await.unwrap_or(crate::repo::Stats {
+        posts: 0,
+        comments: 0,
+        first_created: 0,
+        last_activity: 0,
+    });
     let chrome = Chrome {
         cfg: &state.cfg,
         site: &site,
@@ -3449,13 +3462,19 @@ async fn write_preview(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         recent_posts: &recent_posts,
         archives: &archives,
         recent: &recent,
+        hot_posts: &hot_posts,
+        random_posts: &random_posts,
+        friend_links: &friend_links,
+        stats: &stats,
         now,
         cookies: HashMap::new(),
         viewer_name: None,
         viewer_uid: 0,
         viewer_auth: "",
+        accept_language: None,
         page_url: "",
         access_ids: (None, None),
+        viewer_is_editor: false,
     };
     let view = SingleView {
         post: &post,
@@ -3473,6 +3492,9 @@ async fn write_preview(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         comment_nav: "",
         ping_html: "",
         attachment_html: "",
+        stars: 0,
+        cross_total: 0,
+        cross_json: None,
     };
     match state.theme.render_single(&chrome, &view) {
         Ok(html) => html_ok(html),

@@ -62,7 +62,11 @@ pub fn render_comments(
             Item {
                 title: c.author.clone(),
                 link: abs(base, &path),
-                html: text::render_comment_html(&c.text, markdown),
+                html: if c.text.contains("[secret]") {
+                    "<p>此条为私密说说，仅发布者可见</p>".to_string()
+                } else {
+                    text::render_comment_html(&c.text, markdown)
+                },
                 author: c.author.clone(),
                 created: c.created,
             }

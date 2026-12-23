@@ -46,7 +46,7 @@ cargo test
 
 要用自己的 HTML，把 `base.html`、`list.html`、`single.html`、`search.html`、`404.html` 放到 `THEME_DIR`。进程启动时同名文件覆盖内置模板。后台「编辑当前外观」可以保存这些已经存在的 `.html`，并检查文件是否可写。换模板引擎时实现同一个 `Renderer` 即可，HTTP 层不绑定具体引擎。这里不执行 PHP 外观。没有设置项的外观不显示「设置外观」，打开设置页会回到外观列表。
 
-主题文件不要放进 git。
+仓库附带可选的前台模板 `glass`（`themes/glass/`）。套用需要两步：设置环境变量 `THEME_DIR=themes/glass` 让前台使用这套 HTML，并在后台「外观」启用 `glass`（写入 `options.theme`，用于打开设置页 `logoUrl` / `asideItems`）。只设 `THEME_DIR` 不选外观时前台会渲染 glass 模板但不会有它的设置页；只在后台选 `glass` 而没设 `THEME_DIR` 时前台仍是内置模板。`glass` 的主题设置保存在 `theme:glass`。随仓库发布主题模板/图片前请确认来源与授权。
 
 ## 路由
 

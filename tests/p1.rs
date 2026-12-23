@@ -11,13 +11,24 @@ use tower::ServiceExt;
 static N: AtomicU64 = AtomicU64::new(1000);
 
 async fn boot() -> (axum::Router, Db) {
+    boot_inner(None).await
+}
+
+async fn boot_theme() -> (axum::Router, Db) {
+    boot_inner(Some(std::path::PathBuf::from("themes/glass"))).await
+}
+
+async fn boot_inner(template_dir: Option<std::path::PathBuf>) -> (axum::Router, Db) {
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "tiebidli-p1-{n}-{}.db",
         std::process::id(),
     ));
     let _ = std::fs::remove_file(&path);
-    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        path.display().to_string().replace(std::path::MAIN_SEPARATOR, "/")
+    );
     let mut cfg = Config::for_test(&url);
     let uploads = path.with_extension("uploads");
     std::fs::create_dir_all(&uploads).expect("uploads");
@@ -26,11 +37,13 @@ async fn boot() -> (axum::Router, Db) {
     let theme_dir = themes.join("default");
     std::fs::create_dir_all(theme_dir.join("assets/css")).expect("theme dir");
     std::fs::write(theme_dir.join("assets/css/style.css"), "/* test */").expect("marker");
+    // glass 外观目录存在，后台才能进「设置外观」并落库 theme:glass。
+    std::fs::create_dir_all(themes.join("glass")).expect("glass theme dir");
     cfg.theme_dir = theme_dir;
     let backups = path.with_extension("backups");
     std::fs::create_dir_all(&backups).expect("backups");
     cfg.backup_dir = backups;
-    cfg.template_dir = None;
+    cfg.template_dir = template_dir;
     let db = Db::connect(&url, &cfg.prefix).await.expect("connect");
     for stmt in include_str!("../schema/typecho-1.2-sqlite.sql").split(';') {
         let stmt = stmt.trim();
@@ -39,6 +52,9 @@ async fn boot() -> (axum::Router, Db) {
         }
         sqlx::query(stmt).execute(&db.pool).await.expect("schema");
     }
+    tiebidli::stars::ensure_stars_columns(&db)
+        .await
+        .expect("stars columns");
     seed(&db).await;
     let app = build_router(Arc::new(AppState::new(db.clone(), cfg)));
     (app, db)
@@ -742,4 +758,451 @@ async fn access_feed_entrypoint_ua_parity() {
     let (_, robot, _, browser) = last_ep(&db).await;
     assert_eq!(robot, 0);
     assert_eq!(browser, "Chrome");
+}
+
+#[tokio::test]
+async fn theme_parity_layout_and_actions() {
+    // 新主题骨架：THEME_DIR 指向 themes/glass，断言参照站对齐的 class/节点。
+    let (app, db) = boot_theme().await;
+    let cookie = login(&app).await;
+    activate(&app, &db, &cookie, "Access").await;
+    activate(&app, &db, &cookie, "Links").await;
+    sqlx::query(r#"INSERT INTO "typecho_links" ("name","url","sort","image","description","user","order") VALUES ('bobo','https://example.com','ten','','','',0)"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let (status, home, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    for needle in [
+        "blog-post post-list",
+        "single-post panel",
+        "index-post-title",
+        "post-item-foot",
+        "浏览次数",
+        "post-calendar",
+        "category-radar",
+        "widget-tabs-4-hots",
+        "使用links插件",
+        "bobo",
+        "app-header",
+        "app-aside",
+        "app-content-body",
+        "app-footer",
+        "search_modal",
+        "searchform1",
+        "aside-user",
+        "rightAside",
+        "widget-tabs-4-comments",
+        "blog_info",
+        "tag_cloud",
+        "profile-strip",
+    ] {
+        assert!(home.contains(needle), "missing {needle}");
+    }
+
+    // 文章页：正文容器、目录、朗读/阅读模式、点赞按钮与计数。
+    let (status, single, _, _) = get(&app, "/archives/1/").await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    for needle in [
+        "entry-content",
+        "tocTree",
+        "star_post",
+        "like_label",
+        "post_speech",
+        "read_mode_toggle",
+        "respond-post-1",
+    ] {
+        assert!(single.contains(needle), "missing {needle}");
+    }
+
+    // 点赞：只接受 POST + 同源 XHR 头。GET/裸表单拒绝；成功 1，带 cookie 重复 2，不存在/不可见回 -1。
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder().uri("/?action=star_post&cid=1").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder().method("POST").uri("/?action=star_post&cid=1").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body, _, headers) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_post&cid=1")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "1");
+    let star_cookie = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(star_cookie.contains("extend_post_stars"), "{star_cookie}");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_post&cid=1")
+            .header("cookie", &star_cookie)
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "2");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_post&cid=99999")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "-1");
+    // star_talk 缺参数/无行同样 -1。
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_talk&coid=99999")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "-1");
+    // 草稿/隐藏内容不能点赞：临时把页面 6 改成 draft。
+    sqlx::query(r#"UPDATE "typecho_contents" SET status = 'draft' WHERE cid = 6"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_post&cid=6")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "-1");
+    sqlx::query(r#"UPDATE "typecho_contents" SET status = 'publish' WHERE cid = 6"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // 模板不再加载 jQuery/PJAX。
+    assert!(!single.contains("jquery.pjax"), "{single}");
+    assert!(!single.contains("jquery.min.js"), "{single}");
+    assert!(single.contains("IS_PJAX: '0'"), "{single}");
+
+    // 时光机编辑：匿名 100。
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/action/cross-edit?do=edit&coid=1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("text=hi"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"code\":100"), "{body}");
+}
+
+#[tokio::test]
+async fn cross_edit_authed_flow() {
+    // 登录作者改自己的时光机评论：token 绑定来源页，成功 code 0 并落库。
+    let (app, db) = boot_theme().await;
+    sqlx::query(
+        r#"INSERT INTO "typecho_contents"
+        ("cid","title","slug","created","modified","text","order","authorId","template","type","status","password","commentsNum","allowComment","allowPing","allowFeed","parent")
+        VALUES (100, '时光机', 'cross', 1700000000, 1700000100, 'x', 0, 1, NULL, 'page', 'publish', '', 0, '1', '1', '1', 0)"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let coid: i64 = sqlx::query(
+        r#"INSERT INTO "typecho_comments" ("cid","created","author","authorId","ownerId","mail","url","ip","agent","text","type","status","parent")
+        VALUES (100, 1700000000, '站长', 1, 1, '', '', '127.0.0.1', '', '旧内容', 'comment', 'approved', 0) RETURNING coid"#,
+    )
+    .fetch_one(&db.pool)
+    .await
+    .map(|row| tiebidli::db::col_i64(&row, "coid").unwrap())
+    .unwrap_or(1);
+    sqlx::query(
+        r#"INSERT INTO "typecho_comments" ("cid","created","author","authorId","ownerId","mail","url","ip","agent","text","type","status","parent")
+        VALUES (100, 1700000001, '站长', 1, 1, '', '', '127.0.0.1', '', '[secret]机密内容[/secret]', 'comment', 'approved', 0)"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // 评论者 URL 含引号时，glass 模板自动转义，不再作为属性注入。
+    sqlx::query(r#"UPDATE "typecho_comments" SET url = ? WHERE coid = ?"#)
+        .bind("http://x/\"onmouseover=\"alert(1)")
+        .bind(coid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // 匿名访客只能看到私密占位，响应里不能出现原文（含 data-text / JSON 回填）。
+    let (status, anon, _, _) = get(&app, "/cross.html").await;
+    assert_eq!(status, StatusCode::OK, "{anon}");
+    assert!(anon.contains("私密说说"), "{anon}");
+    assert!(!anon.contains("机密内容"), "secret leaked to anonymous: {anon}");
+    let cookie = login(&app).await;
+    let auth = auth_code(&db).await.unwrap_or_default();
+    // 时光机页渲染的是按钮（由 JS 发 POST），不再输出会 403 的 GET 链接。
+    let (status, cross, _, _) = call(
+        &app,
+        Request::builder().uri("/cross.html").header("cookie", &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cross}");
+    for needle in ["cross_stream", "star_talk", "cross-edit-link", "cross-delete-link", "旧内容", "btn-xs"] {
+        assert!(cross.contains(needle), "missing {needle}");
+    }
+    assert!(!cross.contains("href=\"/action/cross-edit"), "{cross}");
+    assert!(!cross.contains("\"onmouseover=\"alert(1)"), "author_url attribute injection: {cross}");
+    assert!(cross.contains("&quot;onmouseover=&quot;alert(1)"), "author_url should be escaped: {cross}");
+    // token 绑定 coid + 动作；拿旧版“绑定 URL”的 token 不能通过。
+    let old = tiebidli::auth::security_token(
+        "test-secret",
+        Some((auth.as_str(), 1)),
+        "http://test.local/cross.html",
+    );
+    let old_uri = format!("/action/cross-edit?do=edit&coid={coid}&_={old}");
+    let (_, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(&old_uri)
+            .header("cookie", &cookie)
+            .header("x-requested-with", "XMLHttpRequest")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("text=不该成功"))
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("\"code\":100"), "{body}");
+    let code = tiebidli::auth::security_token(
+        "test-secret",
+        Some((auth.as_str(), 1)),
+        &format!("cross-edit:{coid}:edit"),
+    );
+    let uri = format!("/action/cross-edit?do=edit&coid={coid}&_={code}");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("cookie", &cookie)
+            .header("x-requested-with", "XMLHttpRequest")
+            .header("referer", "http://test.local/cross.html")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("text=新内容"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"code\":0"), "{body}");
+    let (status, cross, _, _) = call(
+        &app,
+        Request::builder().uri("/cross.html").header("cookie", &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cross}");
+    for needle in ["cross_stream", "star_talk", "新内容", "cross-edit-link", "cross-delete-link"] {
+        assert!(cross.contains(needle), "missing {needle}");
+    }
+    assert!(cross.contains("data-text=\"新内容\""), "{cross}");
+    // 删除：同样需要 coid+delete 的 token 与 XHR 头。
+    let del = tiebidli::auth::security_token(
+        "test-secret",
+        Some((auth.as_str(), 1)),
+        &format!("cross-edit:{coid}:delete"),
+    );
+    let del_uri = format!("/action/cross-edit?do=delete&coid={coid}&_={del}");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(&del_uri)
+            .header("cookie", &cookie)
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"code\":0"), "{body}");
+    let left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "typecho_comments" WHERE coid = ?"#)
+        .bind(coid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn glass_aside_items_config_and_render() {
+    // glass 外观：空配置只有首页；设置页可存 asideItems；前台按 Home→自定义→分隔线渲染；非法 JSON 不崩。
+    let (app, db) = boot_theme().await;
+    let cookie = login(&app).await;
+
+    // 未启用 glass 前：active 为默认外观，设置页是默认表单（无 asideItems）。
+    let (status, page, _, _) = call(
+        &app,
+        Request::builder().uri("/admin/options-theme.php").header("cookie", &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(!page.contains("asideItems"), "{page}");
+
+    // 启用 glass（写默认空配置）。
+    let (path, referer) = sign_action(&db, "/action/themes-edit?change=glass").await;
+    let (status, _, headers) = post_form(&app, &path, "", &cookie, referer).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(headers.get("location").unwrap().to_str().unwrap().contains("notice="));
+
+    // 设置页可进，含 asideItems 大文本框。
+    let (status, page, _, _) = call(
+        &app,
+        Request::builder().uri("/admin/options-theme.php").header("cookie", &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("asideItems"), "{page}");
+    assert!(page.contains("左侧边栏自定义导航"), "{page}");
+
+    // 空配置：只有首页，无自定义项。
+    let (status, home, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let home_pos = home.find("data-feather=\"home\"").expect("home icon");
+    let line_pos = home.find("line dk").expect("divider");
+    assert!(home_pos < line_pos, "home before divider");
+    assert!(!home.contains("custom-nav-test.html"), "{home}");
+
+    // 保存有效 JSON：前台出对应链接，位置在 Home 与分隔线之间。
+    let aside = r#"{"name": "测试导航", "link": "/custom-nav-test.html", "feather": "star", "target": "_blank"}"#;
+    let (path, referer) = sign_action(&db, "/action/themes-edit?config").await;
+    let form = format!("logoUrl=&asideItems={}", urlencoding::encode(aside));
+    let (status, _, headers) = post_form(&app, &path, &form, &cookie, referer).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(headers.get("location").unwrap().to_str().unwrap().contains("notice="));
+    // 保存后读回：库里 theme:glass 含提交的原文。
+    let stored: Option<String> =
+        sqlx::query_scalar(r#"SELECT value FROM "typecho_options" WHERE name = 'theme:glass'"#)
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(stored.as_deref().is_some_and(|v| v.contains("/custom-nav-test.html")), "{stored:?}");
+    let (status, page, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    // 注：href 里的 `/` 会被模板转义为 `&#x2f;`，断言用不含斜杠的 marker。
+    for needle in ["custom-nav-test.html", "data-feather=\"star\"", "target=\"_blank\"", "测试导航"] {
+        assert!(page.contains(needle), "missing {needle}");
+    }
+    let home_pos = page.find("data-feather=\"home\"").expect("home icon");
+    let item_pos = page.find("custom-nav-test.html").expect("custom item");
+    let line_pos = page.find("line dk").expect("divider");
+    assert!(home_pos < item_pos && item_pos < line_pos, "order: home, custom, divider");
+
+    // 非法 JSON：不崩，只显示首页。
+    let (path, referer) = sign_action(&db, "/action/themes-edit?config").await;
+    let (status, _, _) =
+        post_form(&app, &path, "logoUrl=&asideItems=%7Boops", &cookie, referer).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let (status, page, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("data-feather=\"home\""), "{page}");
+    assert!(!page.contains("custom-nav-test.html"), "{page}");
+
+    // 标准 JSON 数组写法同样生效（设置页说明与实现一致）。
+    let array = r#"[{"name": "数组导航", "link": "/array-nav-test.html", "feather": "book"}]"#;
+    let (path, referer) = sign_action(&db, "/action/themes-edit?config").await;
+    let form = format!("logoUrl=&asideItems={}", urlencoding::encode(array));
+    let (status, _, _) = post_form(&app, &path, &form, &cookie, referer).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let (status, page, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("array-nav-test.html"), "array asideItems missing: {page}");
+    assert!(page.contains("数组导航"), "array asideItems missing text: {page}");
+}
+
+#[tokio::test]
+async fn reader_requests_never_create_star_columns() {
+    let (app, db) = boot_theme().await;
+    sqlx::query(r#"ALTER TABLE "typecho_contents" DROP COLUMN stars"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"ALTER TABLE "typecho_comments" DROP COLUMN stars"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, page, _, _) = get(&app, "/archives/1/").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let (status, body, _, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/?action=star_post&cid=1")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "-1", "缺列时只读降级，不应成功或自动补列");
+    for table in ["typecho_contents", "typecho_comments"] {
+        let has: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'stars'"
+        ))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(has, 0, "{table}.stars 不应由读者请求创建");
+    }
+}
+
+#[tokio::test]
+async fn glass_thumb_is_escaped_and_default_theme_has_no_glass_sidebar() {
+    let (app, db) = boot_theme().await;
+    sqlx::query(
+        r#"INSERT INTO "typecho_fields" ("cid","name","type","str_value","int_value","float_value")
+           VALUES (1, 'thumb', 'str', 'x" onerror="alert(1)', 0, 0)"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (status, home, _, _) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert!(!home.contains("onerror"), "unsafe thumb sent to HTML: {home}");
+    assert!(!home.contains("alert(1)"), "unsafe thumb sent to HTML: {home}");
+
+    // 默认模板站点不渲染 glass 的额外侧栏块。
+    let (plain, _db2) = boot().await;
+    let (status, plain_home, _, _) = get(&plain, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!plain_home.contains("widget-hots"), "{plain_home}");
+    assert!(!plain_home.contains("widget-links"), "{plain_home}");
 }

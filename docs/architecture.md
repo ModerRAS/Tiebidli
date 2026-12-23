@@ -66,10 +66,10 @@ flowchart LR
 `Renderer` 接收页面上下文（站点 options、当前文章、列表、分页、侧栏、评论树），返回 HTML。默认实现是内置 MiniJinja 模板。
 
 - `THEME_DIR`：启动时用同名 html 覆盖 `base.html`、`list.html`、`single.html`、`search.html`、`404.html`。以后可以在这个接口后面换别的模板引擎，HTTP 层不用改。
-- `THEME_STATIC_DIR`：主题静态文件，挂到 `/usr/themes/{theme}/`。`options.theme` 是目录名，缺省 `default`。主题自己的设置读 `theme:{name}`。
+- `THEME_STATIC_DIR`：主题静态文件，挂到 `/usr/themes/{theme}/`。`options.theme` 是目录名，缺省 `default`。主题自己的设置读 `theme:{name}`。仓库附带可选模板 `themes/glass/`；完整启用要同时设 `THEME_DIR=themes/glass`（前台 HTML）并在后台启用 `glass`（设置页与资产前缀）。
 - 内置模板对齐 Typecho 1.2.1 默认主题 `usr/themes/default/` 的页头、列表、文章、归档、评论和侧栏。样式在 `static/themes/default/`（GPL-2.0，`normalize.css` 为 MIT）。目录里有 `assets/css/style.css` 时，默认模板改用那一套样式。
 - 后台 `/admin/themes.php` 列出 `THEME_STATIC_DIR` 父目录下的外观。启用走 `/action/themes-edit?change=`，写入 `options.theme`，并删掉上一套外观的 `theme:{name}`。`frontPage` 以 `file:` 开头时改回 `recent`。
-- 目录名 `default` 有内置设置页 `/admin/options-theme.php`：`logoUrl` 和 `sidebarBlock`（最新文章、最近回复、分类、归档、其它）。其它目录隐藏「设置外观」，打开 `/admin/options-theme.php` 回到外观列表并提示「该外观没有设置项」。`/admin/theme-editor.php` 读写 `THEME_DIR` 里已有的 `.html`，文件不可写时显示「此文件无法写入」。不编辑也不执行 PHP。
+- 目录名 `default` 有内置设置页 `/admin/options-theme.php`：`logoUrl` 和 `sidebarBlock`（最新文章、最近回复、分类、归档、其它）。`glass` 也有设置页：`logoUrl` 与 `asideItems`（标准 JSON 数组或对象片段，只做扁平项）。注意只切 `options.theme=glass` 不会改前台 HTML 模板，必须同时设置 `THEME_DIR=themes/glass`；前台渲染也不再加载 jQuery/PJAX。其它目录隐藏「设置外观」，打开 `/admin/options-theme.php` 回到外观列表并提示「该外观没有设置项」。`/admin/theme-editor.php` 读写 `THEME_DIR` 里已有的 `.html`，文件不可写时显示「此文件无法写入」。不编辑也不执行 PHP。
 - 插件不是加载机制。`plugins` 模块是一份静态登记表：功能写在普通 Rust 模块里，和主程序编进同一个二进制。启用、停用只改 `options.plugins`，并决定已经写好的钩子会不会跑。这个选项的形状与 Typecho `Plugin::export()` 相同；插件设置在 `plugin:{Name}`。不加载 DLL，不 `dlopen` `.so`，不在运行时载入插件 crate，也不跑 WASM，也不扫描 `usr/plugins`。登记表里有 HelloWorld：启用后只在后台顶栏显示 `word`，默认 `Hello World`。配置页是 `/admin/options-plugin.php?config=HelloWorld`，动作是 `/action/plugins-edit`。公开模板仍预留 `plugin_header` / `plugin_footer`，不写插件名。HelloWorld 不登记公开页页脚。写入 `plugins` 的回调是 Typecho HelloWorld 的 `admin/menu.php:navBar`。没有 `personalConfig` 时，个人设置页不出现插件区块。
 
 ## 后台

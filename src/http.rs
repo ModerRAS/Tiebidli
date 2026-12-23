@@ -8,7 +8,7 @@ use crate::feed::{self, FeedKind};
 use crate::links::{self, category_vals};
 use crate::model::{Comment, Post, Site};
 use crate::render::{Chrome, SingleView};
-use crate::repo::{ListFilter, NewComment};
+use crate::repo::{ListFilter, NewComment, Stats};
 use crate::text::{self, trunc_bytes};
 use crate::theme::{self, Renderer};
 use crate::write;
@@ -159,6 +159,13 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
     if path == "/access/log/delete.json" {
         return access_delete_json(state, &site, &cookies, &bytes).await;
     }
+    if path == "/action/cross-edit" {
+        return cross_edit_action(state, &site, &parts.method, &query, &form, &parts.headers, &cookies).await;
+    }
+    // 主题点赞：`action=star_post&cid=` / `action=star_talk&coid=`（GET/POST 均可，纯文本 1/2/-1）。
+    if let Some(resp) = star_action(state, &site, &parts.method, &query, &form, &parts.headers, &cookies).await {
+        return Ok(resp);
+    }
     if path == "/action/xmlrpc" {
         return crate::xmlrpc::handle(
             &state.db,
@@ -201,10 +208,47 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
             archives.push((year, month, ts));
         }
     }
+    // glass 专属侧栏数据只在真的加载 glass HTML 模板时查询；只切 options.theme 不改模板，默认主题不多跑查询/不多出块。
+    let glass = state
+        .cfg
+        .template_dir
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n == "glass")
+        .unwrap_or(false);
+    let (hot_posts, random_posts, friend_links, stats) = if glass {
+        (
+            hot_posts(state, &site, now).await,
+            state.db.random_posts(5, now).await.unwrap_or_default(),
+            friend_links_ten(state, &site).await,
+            state.db.stats(now).await.unwrap_or(Stats {
+                posts: 0,
+                comments: 0,
+                first_created: 0,
+                last_activity: 0,
+            }),
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Stats {
+                posts: 0,
+                comments: 0,
+                first_created: 0,
+                last_activity: 0,
+            },
+        )
+    };
     let bag = ChromeBag {
         recent_posts,
         recent: state.db.recent_comments(5, now).await?,
         archives,
+        hot_posts,
+        random_posts,
+        friend_links,
+        stats,
     };
     let root = auth::site_root(
         &state.cfg.site_url,
@@ -216,6 +260,7 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
     let viewer_auth = viewer.as_ref().map(|user| user.auth_code.clone()).unwrap_or_default();
     // 对齐 PHP `Access_Core::isAdmin`：管理员访问不记日志（浏览数照常按 cookie 去重）。
     let viewer_is_admin = viewer.as_ref().is_some_and(|user| user.pass("administrator"));
+    let viewer_is_editor = viewer.as_ref().is_some_and(|user| user.pass("editor"));
     let page_url = absolute_url(&parts.headers, &request_path, &site);
     let ctx = ReqCtx {
         state,
@@ -235,6 +280,7 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
         viewer_uid,
         viewer_auth: &viewer_auth,
         viewer_is_admin,
+        viewer_is_editor,
         page_url: &page_url,
     };
     match walk(&ctx, &path).await? {
@@ -247,6 +293,28 @@ struct ChromeBag {
     recent_posts: Vec<Post>,
     recent: Vec<(Comment, Post)>,
     archives: Vec<(i32, u32, i64)>,
+    hot_posts: Vec<Post>,
+    random_posts: Vec<Post>,
+    friend_links: Vec<crate::friend_links::FriendLink>,
+    stats: Stats,
+}
+
+/// 侧栏热门：Access 启用时按浏览数，否则按评论数（失败都回空，不阻塞渲染）。
+async fn hot_posts(state: &AppState, site: &Site, now: i64) -> Vec<Post> {
+    if crate::plugins::is_active(site, "Access") {
+        if let Ok(posts) = state.db.hot_posts_by_views(10, now).await {
+            return posts;
+        }
+    }
+    state.db.hot_posts(10, now).await.unwrap_or_default()
+}
+
+/// 侧栏友链：Links 启用时取全站 `ten` 分组（失败回空）。
+async fn friend_links_ten(state: &AppState, site: &Site) -> Vec<crate::friend_links::FriendLink> {
+    if !crate::plugins::is_active(site, "Links") {
+        return Vec::new();
+    }
+    crate::friend_links::list_by_sort(&state.db, "ten").await.unwrap_or_default()
 }
 
 struct ReqCtx<'a> {
@@ -267,6 +335,7 @@ struct ReqCtx<'a> {
     viewer_uid: i64,
     viewer_auth: &'a str,
     viewer_is_admin: bool,
+    viewer_is_editor: bool,
     page_url: &'a str,
 }
 
@@ -1041,7 +1110,7 @@ async fn show_single(
             .comments_for(post.cid, &author, &mail, false)
             .await?
     };
-    let comment_page = comments::page_of(ctx.site, all, ctx.comment_page);
+    let comment_page = comments::page_of(ctx.site, all.clone(), ctx.comment_page);
     let comment_nav = comments::nav_html(ctx.site, post, &comment_page);
     let ping_html = comments::ping_list_html(&comment_page.pings);
     let attachment_html = if post.kind == "attachment" {
@@ -1077,6 +1146,17 @@ async fn show_single(
         comment_nav: &comment_nav,
         ping_html: &ping_html,
         attachment_html: &attachment_html,
+        stars: crate::stars::star_count(&ctx.state.db, &ctx.state.db.table("contents"), "cid", post.cid).await,
+        cross_total: if post.kind == "page" && post.slug == "cross" {
+            all.iter().filter(|c| c.author_id != 0).count()
+        } else {
+            0
+        },
+        cross_json: if post.kind == "page" && post.slug == "cross" {
+            Some(crate::render::cross_stream_json(&ctx.state.db, &chrome, post, &all).await)
+        } else {
+            None
+        },
     };
     let html = ctx.state.theme.render_single(&chrome, &view)?;
     let status = extra.status.unwrap_or(if locked {
@@ -1110,6 +1190,159 @@ async fn show_single(
         attach_entrypoint(&mut headers, log_archive_visit(ctx, Some(post.cid), None).await);
     }
     Ok(Step::Done(html_response(ctx, status, html, &headers)))
+}
+
+/// 主题点赞（对齐主题 `Star::starCommon`）：cookie 去重，成功 `1`、已赞 `2`、失败 `-1`。
+/// 非点赞请求返回 `None`，继续正常调度。
+async fn star_action(
+    state: &AppState,
+    site: &crate::model::Site,
+    method: &Method,
+    query: &HashMap<String, String>,
+    form: &HashMap<String, String>,
+    headers: &HeaderMap,
+    cookies: &HashMap<String, String>,
+) -> Option<Response> {
+    let action = query.get("action").or_else(|| form.get("action"))?;
+    let cookie_key = match action.as_str() {
+        "star_post" => "extend_post_stars",
+        "star_talk" => "extend_say_stars",
+        _ => return None,
+    };
+    if *method != Method::POST {
+        return Some(plain(StatusCode::METHOD_NOT_ALLOWED, "-1"));
+    }
+    // 自定义头只能由同源 JS 设置；普通跨站表单无法带上它。
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+        .unwrap_or(false);
+    if !xhr {
+        return Some(plain(StatusCode::FORBIDDEN, "-1"));
+    }
+    let fail = || plain(StatusCode::OK, "-1");
+    let id_key = if action == "star_post" { "cid" } else { "coid" };
+    let Some(id) = query
+        .get(id_key)
+        .or_else(|| form.get(id_key))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    else {
+        return Some(fail());
+    };
+    let root = auth::site_root(&state.cfg.site_url, &links::site_base(&state.cfg.site_url, site));
+    let name = crate::auth::cookie_name(&root, cookie_key);
+    let seen = cookies.get(&name).map(String::as_str).unwrap_or("");
+    if crate::stars::already_starred(seen, id) {
+        return Some(plain(StatusCode::OK, "2"));
+    }
+    let now = chrono::Utc::now().timestamp();
+    let starred = if action == "star_post" {
+        crate::stars::star_post_once(&state.db, id, now).await
+    } else {
+        crate::stars::star_talk_once(&state.db, id, now).await
+    };
+    if starred.is_none() {
+        return Some(fail());
+    }
+    let mut headers_out = HeaderMap::new();
+    push_cookie(&mut headers_out, &name, &crate::stars::mark_starred(seen, id), None);
+    let mut resp = plain(StatusCode::OK, "1");
+    for (k, v) in headers_out.iter() {
+        resp.headers_mut().append(k, v.clone());
+    }
+    let _ = headers;
+    Some(resp)
+}
+
+/// 给 `admin::action_dispatch` 用的时光机编辑入口（自带登录 + contributor + `_` 校验）。
+pub(crate) async fn cross_edit_route(
+    state: &AppState,
+    method: &Method,
+    query: &HashMap<String, String>,
+    body: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let now = chrono::Utc::now().timestamp();
+    let Ok(site) = state.db.load_site(now).await else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "读取设置失败");
+    };
+    let form = form_pairs(body);
+    let cookies = cookies_from(headers);
+    cross_edit_action(state, &site, method, query, &form, headers, &cookies)
+        .await
+        .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "页面生成失败"))
+}
+
+/// 时光机评论编辑/删除（对齐主题 `CrossAction` 的登录 + contributor 门禁与 `_` 校验）。
+/// 参照站把编辑入口直接渲进 HTML（未登录点开才 302），这里同样只做 API 门禁。
+async fn cross_edit_action(
+    state: &AppState,
+    site: &crate::model::Site,
+    method: &Method,
+    query: &HashMap<String, String>,
+    form: &HashMap<String, String>,
+    headers: &HeaderMap,
+    cookies: &HashMap<String, String>,
+) -> anyhow::Result<Response> {
+    let fail = || json_response(serde_json::json!({"code": 100, "data": "forbidden"}));
+    if *method != Method::POST {
+        return Ok(fail());
+    }
+    let root = auth::site_root(&state.cfg.site_url, &links::site_base(&state.cfg.site_url, site));
+    let user = auth::session_user(&state.db, &root, cookies).await.ok().flatten();
+    let Some(user) = user.filter(|u| u.pass("contributor")) else {
+        return Ok(fail());
+    };
+    // 绑定同源请求头；普通跨站表单无法伪造自定义头。
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+        .unwrap_or(false);
+    if !xhr {
+        return Ok(fail());
+    }
+    let given = query.get("_").or_else(|| form.get("_")).map(String::as_str).unwrap_or("");
+    let coid: i64 = query
+        .get("coid")
+        .or_else(|| form.get("coid"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let op = query.get("do").or_else(|| form.get("do")).map(String::as_str).unwrap_or("");
+    if coid <= 0 || !matches!(op, "edit" | "delete") {
+        return Ok(fail());
+    }
+    let token = auth::security_token(
+        site.get("secret"),
+        Some((user.auth_code.as_str(), user.uid)),
+        &format!("cross-edit:{coid}:{op}"),
+    );
+    if given != token {
+        return Ok(fail());
+    }
+    let can = state
+        .db
+        .comment_author(coid)
+        .await
+        .is_ok_and(|author| author == user.uid || user.pass("editor"));
+    if !can {
+        return Ok(fail());
+    }
+    let ok = match op {
+        "delete" => state.db.delete_comment(coid).await.is_ok(),
+        "edit" => {
+            let text = form.get("text").map(String::as_str).unwrap_or("");
+            !text.trim().is_empty() && state.db.update_comment_text(coid, text).await.is_ok()
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(json_response(serde_json::json!({"code": 0})))
+    } else {
+        Ok(fail())
+    }
 }
 
 /// `GET /access/log/track.gif`：启用门控，始终回 1x1 GIF。
@@ -1730,7 +1963,9 @@ fn looks_like_email(s: &str) -> bool {
 
 fn looks_like_url(s: &str) -> bool {
     matches!(url::Url::parse(s), Ok(u) if u.scheme() == "http" || u.scheme() == "https")
-        && !s.chars().any(char::is_whitespace)
+        && !s.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '\x60')
+        })
 }
 
 fn xss_ok(s: &str) -> bool {
@@ -1827,13 +2062,19 @@ fn chrome<'a>(ctx: &ReqCtx<'a>, cookies: HashMap<String, String>) -> Chrome<'a> 
         recent_posts: &ctx.bag.recent_posts,
         archives: &ctx.bag.archives,
         recent: &ctx.bag.recent,
+        hot_posts: &ctx.bag.hot_posts,
+        random_posts: &ctx.bag.random_posts,
+        friend_links: &ctx.bag.friend_links,
+        stats: &ctx.bag.stats,
         now: ctx.now,
         cookies,
         viewer_name: ctx.viewer_name,
         viewer_uid: ctx.viewer_uid,
         viewer_auth: ctx.viewer_auth,
+        accept_language: ctx.headers.get("accept-language").and_then(|v| v.to_str().ok()),
         page_url: ctx.page_url,
         access_ids: (None, None),
+        viewer_is_editor: ctx.viewer_is_editor,
     }
 }
 
