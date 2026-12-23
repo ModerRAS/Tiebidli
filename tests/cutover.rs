@@ -1382,6 +1382,31 @@ async fn xmlrpc_partial_update_and_revision_publish_preserve_original_fields() {
     assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE cid = 20"#).await, 0);
     assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE cid = 21"#).await, 1, "不能误删另一条更晚修订稿");
     assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_relationships" WHERE cid = 10"#).await, 2, "未提交分类/标签应保留");
+
+    // mt.publishPost 也必须晋升修订稿到原文，而不是把 *_draft 改成新的已发布正文。
+    let publish_xml = r#"<?xml version="1.0"?><methodCall><methodName>mt.publishPost</methodName><params>
+        <param><value><int>21</int></value></param>
+        <param><value><string>admin</string></value></param>
+        <param><value><string>adminpass</string></value></param>
+        </params></methodCall>"#;
+    let (status, body, _) = call(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/action/xmlrpc")
+            .header("content-type", "text/xml")
+            .body(Body::from(publish_xml))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("<fault>"), "{body}");
+    assert_eq!(scalar_text(&db, r#"SELECT title FROM "typecho_contents" WHERE cid = 10"#).await, "更晚的修订");
+    assert_eq!(scalar_text(&db, r#"SELECT slug FROM "typecho_contents" WHERE cid = 10"#).await, "rev-newer");
+    assert_eq!(scalar_text(&db, r#"SELECT text FROM "typecho_contents" WHERE cid = 10"#).await, "更晚正文");
+    assert_eq!(scalar_text(&db, r#"SELECT type FROM "typecho_contents" WHERE cid = 10"#).await, "post");
+    assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE cid = 21"#).await, 0);
+    assert_eq!(scalar_i64(&db, r#"SELECT COUNT(*) FROM "typecho_contents" WHERE type IN ('post','post_draft')"#).await, 1, "不能产生第二篇正文");
 }
 
 #[tokio::test]

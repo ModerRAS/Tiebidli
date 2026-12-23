@@ -267,6 +267,7 @@ async fn dispatch(
         "mt.publishPost" => {
             let user = gate!(auth_user(db, params, 1).await);
             let cid = params.first().map(|v| v.as_int()).unwrap_or(0);
+            let _save_guard = crate::admin::SAVE_SERIAL.lock().await;
             let Some(post) = db.content_by_id(cid).await? else {
                 return Ok(fault(404, "文章不存在"));
             };
@@ -275,12 +276,29 @@ async fn dispatch(
             }
             let status = if user.pass("editor") { "publish" } else { "waiting" };
             let mut input = from_post(&post, status, post.created);
-            if input.kind == "post_draft" {
-                input.kind = "post".into();
-            } else if input.kind == "page_draft" {
-                input.kind = "page".into();
+            // 与 metaWeblog.editPost 相同：附属修订稿被发布/送审时更新原文，不能另发一篇正文。
+            if post.parent > 0 && matches!(post.kind.as_str(), "post_draft" | "page_draft") {
+                let Some(target) = db.content_by_id(post.parent).await? else {
+                    return Ok(fault(404, "原文不存在"));
+                };
+                if let Err((code, msg)) = ensure_write(&user, &target) {
+                    return Ok(fault(code, &msg));
+                }
+                input.cid = Some(target.cid);
+                input.kind = target.kind.clone();
+                input.parent = target.parent;
+                input.author_id = target.author_id;
+                input.created = target.created;
+                db.save_content_drop_revision(&input, Some((target.cid, post.cid)))
+                    .await?;
+            } else {
+                if input.kind == "post_draft" {
+                    input.kind = "post".into();
+                } else if input.kind == "page_draft" {
+                    input.kind = "page".into();
+                }
+                db.save_content(&input).await?;
             }
-            db.save_content(&input).await?;
             Ok(ok_value(&val_bool(true)))
         }
         "blogger.deletePost" | "metaWeblog.deletePost" | "wp.deletePage" => {

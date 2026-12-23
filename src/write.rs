@@ -1070,10 +1070,11 @@ impl Db {
         drop_revision: Option<(i64, i64)>,
     ) -> Result<i64, sqlx::Error> {
         let mut tx = self.begin().await?;
-        let cid = save_content_tx(self, &mut tx, input).await?;
+        // 先删本条修订稿释放 slug 等唯一键，再更新原文；全部在同一事务，任一步失败都会回滚。
         if let Some((parent, revision)) = drop_revision {
             delete_revision_cid_tx(self, &mut tx, parent, revision).await?;
         }
+        let cid = save_content_tx(self, &mut tx, input).await?;
         tx.commit().await?;
         Ok(cid)
     }
