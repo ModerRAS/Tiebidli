@@ -67,6 +67,11 @@ impl Db {
             Dialect::Sqlite => "RANDOM()",
         }
     }
+
+    /// 一次保存里的读写都走这条事务连接。SQLite 连接池只有一条连接，事务外再借连接会卡住。
+    pub async fn begin(&self) -> Result<sqlx::Transaction<'_, sqlx::Any>, sqlx::Error> {
+        self.pool.begin().await
+    }
 }
 
 pub fn col_i64(row: &AnyRow, name: &str) -> Result<i64, sqlx::Error> {

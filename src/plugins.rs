@@ -297,7 +297,8 @@ pub fn manage_page(site: &Site) -> String {
         html.push_str(&table_block("禁用的插件", &off_rows, true));
     }
     html.push_str(
-        r#"<p class="description">这里列出的功能都编译进同一程序。启用和停用只改选项，并决定已经写好的钩子会不会运行。不能把 PHP 目录放进 usr/plugins 指望它运行。</p>"#,
+        r#"<p class="description">这里列出的功能都编译进同一程序。启用和停用只改选项，并决定已经写好的钩子会不会运行。不能把 PHP 目录放进 usr/plugins 指望它运行。</p>
+<p class="description">启用 Access 前会增加 <code>access_log</code> 表、相关索引和 <code>contents.views</code> 列。启用 Links 前会增加 <code>links</code> 表。这次新建失败时，插件保持未启用。</p>"#,
     );
     html.push_str("</div></div>");
     html
@@ -393,6 +394,29 @@ pub async fn activate(db: &Db, site: &Site, name: &str) -> Result<&'static str, 
     if activated.iter().any(|(key, _)| key_eq(key, name)) {
         return Err("无法启用插件");
     }
+    // 先改结构并复查，成功后再写入已启用。
+    match name {
+        "Access" => {
+            crate::access::ensure_table(db)
+                .await
+                .map_err(|_| "无法启用插件")?;
+            crate::access::ensure_views_column(db)
+                .await
+                .map_err(|_| "无法启用插件")?;
+            if !crate::access::table_exists(db).await || !crate::access::views_column_exists(db).await {
+                return Err("无法启用插件");
+            }
+        }
+        "Links" => {
+            crate::friend_links::ensure_table(db)
+                .await
+                .map_err(|_| "无法启用插件")?;
+            if !crate::friend_links::table_exists(db).await {
+                return Err("无法启用插件");
+            }
+        }
+        _ => {}
+    }
     let recorded = recorded_handles(plugin);
     activated.push((
         PhpValue::String(name.to_string()),
@@ -417,23 +441,6 @@ pub async fn activate(db: &Db, site: &Site, name: &str) -> Result<&'static str, 
         db.set_option(&option_name(name), &phpval::serialize_string_map(&entries))
             .await
             .map_err(|_| "无法启用插件")?;
-    }
-    // 插件自带的数据表与列：失败即视为启用失败，不臆造成功。
-    match name {
-        "Access" => {
-            crate::access::ensure_table(db)
-                .await
-                .map_err(|_| "无法启用插件")?;
-            crate::access::ensure_views_column(db)
-                .await
-                .map_err(|_| "无法启用插件")?;
-        }
-        "Links" => {
-            crate::friend_links::ensure_table(db)
-                .await
-                .map_err(|_| "无法启用插件")?;
-        }
-        _ => {}
     }
     Ok("插件已经被启用")
 }

@@ -267,6 +267,7 @@ async fn dispatch(
         "mt.publishPost" => {
             let user = gate!(auth_user(db, params, 1).await);
             let cid = params.first().map(|v| v.as_int()).unwrap_or(0);
+            let _save_guard = crate::admin::SAVE_SERIAL.lock().await;
             let Some(post) = db.content_by_id(cid).await? else {
                 return Ok(fault(404, "文章不存在"));
             };
@@ -274,7 +275,30 @@ async fn dispatch(
                 return Ok(fault(code, &msg));
             }
             let status = if user.pass("editor") { "publish" } else { "waiting" };
-            db.save_content(&from_post(&post, status, post.created)).await?;
+            let mut input = from_post(&post, status, post.created);
+            // 与 metaWeblog.editPost 相同：附属修订稿被发布/送审时更新原文，不能另发一篇正文。
+            if post.parent > 0 && matches!(post.kind.as_str(), "post_draft" | "page_draft") {
+                let Some(target) = db.content_by_id(post.parent).await? else {
+                    return Ok(fault(404, "原文不存在"));
+                };
+                if let Err((code, msg)) = ensure_write(&user, &target) {
+                    return Ok(fault(code, &msg));
+                }
+                input.cid = Some(target.cid);
+                input.kind = target.kind.clone();
+                input.parent = target.parent;
+                input.author_id = target.author_id;
+                input.created = target.created;
+                db.save_content_drop_revision(&input, Some((target.cid, post.cid)))
+                    .await?;
+            } else {
+                if input.kind == "post_draft" {
+                    input.kind = "post".into();
+                } else if input.kind == "page_draft" {
+                    input.kind = "page".into();
+                }
+                db.save_content(&input).await?;
+            }
             Ok(ok_value(&val_bool(true)))
         }
         "blogger.deletePost" | "metaWeblog.deletePost" | "wp.deletePage" => {
@@ -323,7 +347,9 @@ async fn save_post(
     if !user.pass("contributor") {
         return Err(fault(403, "没有写权限"));
     }
-    let existing = if let Some(cid) = cid {
+    // 与后台保存共用串行锁，避免 XML-RPC 与后台同时保存/发布修订稿。
+    let _save_guard = crate::admin::SAVE_SERIAL.lock().await;
+    let mut existing = if let Some(cid) = cid {
         match db.content_by_id(cid).await.map_err(|e| fault(500, &e.to_string()))? {
             Some(post) => {
                 if let Err((code, msg)) = ensure_write(user, &post) {
@@ -336,29 +362,6 @@ async fn save_post(
     } else {
         None
     };
-    let title = content
-        .get("title")
-        .map(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "未命名文档".into());
-    let mut text = content
-        .get("description")
-        .map(|v| v.as_str())
-        .unwrap_or_default();
-    if let Some(more) = content.get("mt_text_more").map(|v| v.as_str()) {
-        if !more.is_empty() {
-            text = format!("{text}\n<!--more-->\n{more}");
-        }
-    }
-    if site.flag("xmlrpcMarkdown", false) && !text.contains("<!--markdown-->") {
-        text = format!("<!--markdown-->{text}");
-    }
-    let slug = content
-        .get("wp_slug")
-        .or_else(|| content.get("slug"))
-        .or_else(|| content.get("mt_basename"))
-        .map(|v| v.as_str())
-        .unwrap_or_default();
     let mut status = if publish {
         "publish".to_string()
     } else {
@@ -380,19 +383,86 @@ async fn save_post(
     if !user.pass("editor") && status == "publish" {
         status = "waiting".into();
     }
+    // 对已发布原文的附属修订稿：发布/改状态时直接更新原文（保留原 cid），完成后删除修订稿，
+    // 不能把 parent>0 的 *_draft 直接改成第二篇 post/page。保持 draft 时仍更新修订稿本身。
+    let mut revision_drop: Option<(i64, i64)> = None;
+    if status != "draft" {
+        if let Some(rev) = existing
+            .as_ref()
+            .filter(|p| matches!(p.kind.as_str(), "post_draft" | "page_draft") && p.parent > 0)
+        {
+            let parent_id = rev.parent;
+            let target = db
+                .content_by_id(parent_id)
+                .await
+                .map_err(|e| fault(500, &e.to_string()))?
+                .ok_or_else(|| fault(404, "内容不存在"))?;
+            if let Err((code, msg)) = ensure_write(user, &target) {
+                return Err(fault(code, &msg));
+            }
+            revision_drop = Some((parent_id, rev.cid));
+            existing = Some(target);
+        }
+    }
+    // 部分更新：请求没有带 title/description/slug 时保留目标文章的对应值，不能写默认空值覆盖。
+    let title = content
+        .get("title")
+        .map(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| "未命名文档".into())
+        });
+    let mut text = match content.get("description").map(|v| v.as_str()) {
+        Some(value) => value.to_string(),
+        None => existing.as_ref().map(|p| p.text.clone()).unwrap_or_default(),
+    };
+    if let Some(more) = content.get("mt_text_more").map(|v| v.as_str()) {
+        if !more.is_empty() {
+            text = format!("{text}\n<!--more-->\n{more}");
+        }
+    }
+    if site.flag("xmlrpcMarkdown", false) && !text.contains("<!--markdown-->") {
+        text = format!("<!--markdown-->{text}");
+    }
+    let slug = content
+        .get("wp_slug")
+        .or_else(|| content.get("slug"))
+        .or_else(|| content.get("mt_basename"))
+        .map(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| existing.as_ref().map(|p| p.slug.clone()).unwrap_or_default());
     let created = content
         .get("dateCreated")
         .and_then(|v| parse_date(&v.as_str()))
         .unwrap_or_else(|| existing.as_ref().map(|p| p.created).unwrap_or(now));
-    let categories = category_ids(db, content).await?;
-    let tags = content
-        .get("mt_keywords")
-        .map(|v| v.as_str())
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
+    // XML-RPC 是部分更新：请求未带 categories / mt_keywords 时保留原有分类/标签。
+    let categories = if content.get("categories").is_some() {
+        category_ids(db, content).await?
+    } else {
+        existing
+            .as_ref()
+            .map(|p| p.categories.iter().map(|c| c.mid).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let tags = if content.get("mt_keywords").is_some() {
+        content
+            .get("mt_keywords")
+            .map(|v| v.as_str())
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        existing
+            .as_ref()
+            .map(|p| p.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
     let allow_comment = flag_or(
         content.get("mt_allow_comments"),
         existing.as_ref().map(|p| p.allow_comment).unwrap_or(true),
@@ -405,28 +475,34 @@ async fn save_post(
         .get("wp_password")
         .map(|v| v.as_str())
         .unwrap_or_else(|| existing.as_ref().map(|p| p.password.clone()).unwrap_or_default());
+    let stored_kind = match existing.as_ref().map(|p| p.kind.as_str()) {
+        Some("post_draft") if status != "draft" => "post",
+        Some("page_draft") if status != "draft" => "page",
+        Some(saved) => saved,
+        None => kind,
+    };
     let cid = db
-        .save_content(&ContentInput {
+        .save_content_drop_revision(&ContentInput {
             cid: existing.as_ref().map(|p| p.cid),
             title,
             slug,
             text,
             created,
-            kind: kind.into(),
+            kind: stored_kind.into(),
             status: status.into(),
             password,
             allow_comment,
             allow_ping,
             allow_feed: existing.as_ref().map(|p| p.allow_feed).unwrap_or(true),
             author_id: existing.as_ref().map(|p| p.author_id).unwrap_or(user.uid),
-            parent: 0,
+            parent: existing.as_ref().map(|p| p.parent).unwrap_or(0),
             sort_order: content
                 .get("wp_page_order")
                 .map(|v| v.as_int())
                 .unwrap_or_else(|| existing.as_ref().map(|p| p.sort_order).unwrap_or(0)),
             categories,
             tags,
-        })
+        }, revision_drop)
         .await
         .map_err(|e| fault(500, &e.to_string()))?;
     Ok(cid)

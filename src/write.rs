@@ -61,86 +61,9 @@ pub struct UserInput {
 
 impl Db {
     pub async fn save_content(&self, input: &ContentInput) -> Result<i64, sqlx::Error> {
-        let now = chrono::Utc::now().timestamp();
-        let title = trunc(&input.title, 150);
-        let password = trunc(&input.password, 32);
-        let kind = if input.kind == "page" || input.kind == "attachment" {
-            input.kind.as_str()
-        } else {
-            "post"
-        };
-        let status = normalize_status(&input.status);
-        let yes = |b: bool| if b { "1" } else { "0" };
-        let order = self.order_col();
-        let cid = if let Some(cid) = input.cid {
-            let sql = format!(
-                "UPDATE {} SET title = ?, slug = ?, created = ?, modified = ?, text = ?, {order} = ?, \
-                 authorId = ?, type = ?, status = ?, password = ?, allowComment = ?, allowPing = ?, \
-                 allowFeed = ?, parent = ? WHERE cid = ?",
-                self.table("contents")
-            );
-            sqlx::query(&sql)
-                .bind(&title)
-                .bind(trunc(&input.slug, 150))
-                .bind(input.created)
-                .bind(now)
-                .bind(&input.text)
-                .bind(input.sort_order)
-                .bind(input.author_id)
-                .bind(kind)
-                .bind(status)
-                .bind(empty_null(&password))
-                .bind(yes(input.allow_comment))
-                .bind(yes(input.allow_ping))
-                .bind(yes(input.allow_feed))
-                .bind(input.parent)
-                .bind(cid)
-                .execute(&self.pool)
-                .await?;
-            cid
-        } else {
-            let sql = format!(
-                "INSERT INTO {} (title, slug, created, modified, text, {order}, authorId, template, type, status, password, commentsNum, allowComment, allowPing, allowFeed, parent) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?, ?, ?, ?)",
-                self.table("contents")
-            );
-            let slug = if input.slug.trim().is_empty() {
-                format!("tmp-{now}")
-            } else {
-                trunc(&input.slug, 150)
-            };
-            let res = sqlx::query(&sql)
-                .bind(&title)
-                .bind(&slug)
-                .bind(input.created)
-                .bind(now)
-                .bind(&input.text)
-                .bind(input.sort_order)
-                .bind(input.author_id)
-                .bind(kind)
-                .bind(status)
-                .bind(empty_null(&password))
-                .bind(yes(input.allow_comment))
-                .bind(yes(input.allow_ping))
-                .bind(yes(input.allow_feed))
-                .bind(input.parent)
-                .execute(&self.pool)
-                .await?;
-            last_id(self, res.last_insert_id().unwrap_or(0), "contents", "cid").await?
-        };
-        let slug = unique_slug(self, cid, &input.slug, &title).await?;
-        let sql = format!(
-            "UPDATE {} SET slug = ? WHERE cid = ?",
-            self.table("contents")
-        );
-        sqlx::query(&sql)
-            .bind(&slug)
-            .bind(cid)
-            .execute(&self.pool)
-            .await?;
-        if kind != "attachment" {
-            replace_terms(self, cid, &input.categories, &input.tags).await?;
-        }
+        let mut tx = self.begin().await?;
+        let cid = save_content_tx(self, &mut tx, input).await?;
+        tx.commit().await?;
         Ok(cid)
     }
 
@@ -159,14 +82,48 @@ impl Db {
     }
 
     pub async fn delete_content(&self, cid: i64) -> Result<(), sqlx::Error> {
+        if let Some(revision) = self.revision_of_parent(cid).await? {
+            self.delete_content_row(revision).await?;
+        }
+        self.unattach_files(cid).await?;
+        self.delete_content_row(cid).await
+    }
+
+    async fn delete_content_row(&self, cid: i64) -> Result<(), sqlx::Error> {
         let mids = related_mids(self, cid).await?;
         for table in ["relationships", "comments", "fields", "contents"] {
-            let col = if table == "contents" { "cid" } else { "cid" };
-            let sql = format!("DELETE FROM {} WHERE {col} = ?", self.table(table));
+            let sql = format!("DELETE FROM {} WHERE cid = ?", self.table(table));
             sqlx::query(&sql).bind(cid).execute(&self.pool).await?;
         }
         for mid in mids {
             recount_meta(self, mid).await?;
+        }
+        Ok(())
+    }
+
+    async fn unattach_files(&self, parent: i64) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE {} SET parent = 0 WHERE parent = ? AND type = 'attachment'",
+            self.table("contents")
+        );
+        sqlx::query(&sql).bind(parent).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 同一原文若有多条修订稿，取 `cid` 最大的一条。
+    pub async fn revision_of_parent(&self, parent: i64) -> Result<Option<i64>, sqlx::Error> {
+        let sql = format!(
+            "SELECT cid FROM {} WHERE parent = ? AND (type = 'post_draft' OR type = 'page_draft') \
+             ORDER BY cid DESC LIMIT 1",
+            self.table("contents")
+        );
+        let row = sqlx::query(&sql).bind(parent).fetch_optional(&self.pool).await?;
+        Ok(row.and_then(|r| col_i64(&r, "cid").ok()))
+    }
+
+    pub async fn delete_revision_of(&self, parent: i64) -> Result<(), sqlx::Error> {
+        if let Some(revision) = self.revision_of_parent(parent).await? {
+            self.delete_content_row(revision).await?;
         }
         Ok(())
     }
@@ -621,8 +578,10 @@ impl Db {
     }
 
     pub async fn fields_for(&self, cid: i64) -> Result<Vec<FieldRow>, sqlx::Error> {
+        // MySQL 的 CAST 目标类型没有 TEXT（SQLite 才有），必须按方言选择。
+        let cast = float_cast(&self.dialect);
         let sql = format!(
-            "SELECT name, type, str_value, int_value, CAST(float_value AS TEXT) AS float_text \
+            "SELECT name, type, str_value, int_value, {cast} AS float_text \
              FROM {} WHERE cid = ? ORDER BY name ASC",
             self.table("fields")
         );
@@ -640,40 +599,14 @@ impl Db {
     }
 
     pub async fn replace_fields(&self, cid: i64, fields: &[FieldInput]) -> Result<(), sqlx::Error> {
-        let sql = format!("DELETE FROM {} WHERE cid = ?", self.table("fields"));
-        sqlx::query(&sql).bind(cid).execute(&self.pool).await?;
-        let sql = format!(
-            "INSERT INTO {} (cid, name, type, str_value, int_value, float_value) VALUES (?, ?, ?, ?, ?, ?)",
-            self.table("fields")
-        );
-        for field in fields {
-            if !field_name_ok(&field.name) {
-                continue;
-            }
-            let kind = match field.kind.as_str() {
-                "int" | "float" | "json" => field.kind.as_str(),
-                _ => "str",
-            };
-            let (str_value, int_value, float_value) = match kind {
-                "int" => (None, field.value.trim().parse::<i64>().unwrap_or(0), 0.0),
-                "float" => (None, 0, field.value.trim().parse::<f64>().unwrap_or(0.0)),
-                "json" => (
-                    Some(serde_json::to_string(&field.value).unwrap_or_else(|_| "\"\"".into())),
-                    0,
-                    0.0,
-                ),
-                _ => (Some(field.value.clone()), 0, 0.0),
-            };
-            sqlx::query(&sql)
-                .bind(cid)
-                .bind(trunc(&field.name, 150))
-                .bind(kind)
-                .bind(str_value)
-                .bind(int_value)
-                .bind(float_value)
-                .execute(&self.pool)
-                .await?;
-        }
+        let mut tx = self.begin().await?;
+        apply_fields_tx(self, &mut tx, cid, fields, &[], false)
+            .await
+            .map_err(|err| match err {
+                SaveError::Db(err) => err,
+                SaveError::Invalid(_) => sqlx::Error::Protocol("字段无法保存".into()),
+            })?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1129,6 +1062,370 @@ impl Db {
         }
         Ok(())
     }
+
+    /// 更新正文并在同一事务内删除指定原文的附属修订稿（XML-RPC 发布修订稿用）。
+    pub async fn save_content_drop_revision(
+        &self,
+        input: &ContentInput,
+        drop_revision: Option<(i64, i64)>,
+    ) -> Result<i64, sqlx::Error> {
+        let mut tx = self.begin().await?;
+        // 先删本条修订稿释放 slug 等唯一键，再更新原文；全部在同一事务，任一步失败都会回滚。
+        if let Some((parent, revision)) = drop_revision {
+            delete_revision_cid_tx(self, &mut tx, parent, revision).await?;
+        }
+        let cid = save_content_tx(self, &mut tx, input).await?;
+        tx.commit().await?;
+        Ok(cid)
+    }
+
+    /// 后台一次保存：内容、分类、标签、字段和附件在同一事务里提交。
+    pub async fn save_editor(&self, save: &EditorSave) -> Result<i64, SaveError> {
+        let mut tx = self.begin().await.map_err(SaveError::Db)?;
+        let cid = save_content_tx(self, &mut tx, &save.input)
+            .await
+            .map_err(SaveError::Db)?;
+        if let Some(fields) = &save.fields {
+            apply_fields_tx(
+                self,
+                &mut tx,
+                cid,
+                &fields.fields,
+                &fields.loaded,
+                fields.loaded_submitted,
+            )
+            .await?;
+        }
+        if let Some(ids) = &save.attachments {
+            let parent = if save.attachment_parent > 0 {
+                save.attachment_parent
+            } else {
+                cid
+            };
+            attach_files_tx(
+                self,
+                &mut tx,
+                parent,
+                ids,
+                save.actor_uid,
+                save.actor_is_editor,
+            )
+            .await
+            .map_err(SaveError::Db)?;
+        }
+        if let Some(parent) = save.delete_revision_of {
+            delete_revision_tx(self, &mut tx, parent)
+                .await
+                .map_err(SaveError::Db)?;
+        }
+        tx.commit().await.map_err(SaveError::Db)?;
+        Ok(cid)
+    }
+
+    pub async fn fields_for_checked(&self, cid: i64) -> Result<Vec<FieldRow>, sqlx::Error> {
+        self.fields_for(cid).await
+    }
+
+    pub async fn list_manage_page(
+        &self,
+        filter: &ManageFilter,
+    ) -> Result<(Vec<Post>, i64), sqlx::Error> {
+        let (where_sql, binds) = manage_where(self, filter);
+        let count_sql = format!(
+            "SELECT COUNT(*) AS n FROM {} c WHERE {where_sql}",
+            self.table("contents")
+        );
+        let total = fetch_count(self, &count_sql, &binds).await?;
+        let offset = filter.page.saturating_sub(1) * filter.page_size;
+        let sql = format!(
+            "SELECT {cols} FROM {contents} c LEFT JOIN {users} u ON c.authorId = u.uid \
+             WHERE {where_sql} ORDER BY c.created DESC, c.cid DESC LIMIT ? OFFSET ?",
+            cols = content_cols(self),
+            contents = self.table("contents"),
+            users = self.table("users"),
+        );
+        let mut q = sqlx::query(&sql);
+        for bind in &binds {
+            q = bind_value(q, bind);
+        }
+        let rows = q
+            .bind(filter.page_size)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut posts = Vec::new();
+        for row in &rows {
+            posts.push(map_post_row(row)?);
+        }
+        attach_terms(self, &mut posts).await?;
+        Ok((posts, total))
+    }
+
+    pub async fn count_manage(&self, filter: &ManageFilter) -> Result<i64, sqlx::Error> {
+        let (where_sql, binds) = manage_where(self, filter);
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM {} c WHERE {where_sql}",
+            self.table("contents")
+        );
+        fetch_count(self, &sql, &binds).await
+    }
+
+    pub async fn list_comments_page(
+        &self,
+        filter: &CommentFilter,
+    ) -> Result<(Vec<Comment>, i64), sqlx::Error> {
+        let (where_sql, binds) = comment_where(filter);
+        let count_sql = format!(
+            "SELECT COUNT(*) AS n FROM {comments} c LEFT JOIN {contents} p ON p.cid = c.cid WHERE {where_sql}",
+            comments = self.table("comments"),
+            contents = self.table("contents"),
+        );
+        let total = fetch_count(self, &count_sql, &binds).await?;
+        let offset = filter.page.saturating_sub(1) * filter.page_size;
+        let sql = format!(
+            "SELECT c.coid, c.cid, c.created, c.author, c.authorId, c.ownerId, c.mail, c.url, c.ip, c.text, c.type, c.status, c.parent \
+             FROM {comments} c LEFT JOIN {contents} p ON p.cid = c.cid \
+             WHERE {where_sql} ORDER BY c.created DESC, c.coid DESC LIMIT ? OFFSET ?",
+            comments = self.table("comments"),
+            contents = self.table("contents"),
+        );
+        let mut q = sqlx::query(&sql);
+        for bind in &binds {
+            q = bind_value(q, bind);
+        }
+        let rows = q
+            .bind(filter.page_size)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok((rows.iter().map(map_comment_row).collect(), total))
+    }
+
+    pub async fn count_comments_status(&self, status: &str) -> Result<i64, sqlx::Error> {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM {} WHERE status = ?",
+            self.table("comments")
+        );
+        let row = sqlx::query(&sql).bind(status).fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(|r| col_i64(r, "n").unwrap_or(0)).unwrap_or(0))
+    }
+
+    pub async fn spam_comment_ids(&self) -> Result<Vec<i64>, sqlx::Error> {
+        let sql = format!(
+            "SELECT coid FROM {} WHERE status = 'spam' ORDER BY coid ASC",
+            self.table("comments")
+        );
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        Ok(rows.iter().filter_map(|r| col_i64(r, "coid").ok()).collect())
+    }
+
+    pub async fn titles_for_cids(&self, cids: &[i64]) -> Result<HashMap<i64, (String, i64)>, sqlx::Error> {
+        let mut out = HashMap::new();
+        if cids.is_empty() {
+            return Ok(out);
+        }
+        let marks = vec!["?"; cids.len()].join(",");
+        let sql = format!(
+            "SELECT cid, title, authorId FROM {} WHERE cid IN ({marks})",
+            self.table("contents")
+        );
+        let mut q = sqlx::query(&sql);
+        for cid in cids {
+            q = q.bind(cid);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        for row in rows {
+            let cid = col_i64(&row, "cid").unwrap_or(0);
+            out.insert(cid, (col_str(&row, "title"), col_i64(&row, "authorId").unwrap_or(0)));
+        }
+        Ok(out)
+    }
+
+    pub async fn list_attachments_page(
+        &self,
+        author: Option<i64>,
+        keywords: &str,
+        page: i64,
+        page_size: i64,
+    ) -> Result<(Vec<Post>, i64), sqlx::Error> {
+        let mut where_sql = String::from("c.type = 'attachment'");
+        let mut binds = Vec::new();
+        if let Some(uid) = author {
+            where_sql.push_str(" AND c.authorId = ?");
+            binds.push(SqlBind::I64(uid));
+        }
+        push_keywords(&mut where_sql, &mut binds, "c.title", keywords);
+        let count_sql = format!(
+            "SELECT COUNT(*) AS n FROM {} c WHERE {where_sql}",
+            self.table("contents")
+        );
+        let total = fetch_count(self, &count_sql, &binds).await?;
+        let offset = page.saturating_sub(1) * page_size;
+        let sql = format!(
+            "SELECT {cols} FROM {contents} c LEFT JOIN {users} u ON c.authorId = u.uid \
+             WHERE {where_sql} ORDER BY c.created DESC, c.cid DESC LIMIT ? OFFSET ?",
+            cols = content_cols(self),
+            contents = self.table("contents"),
+            users = self.table("users"),
+        );
+        let mut q = sqlx::query(&sql);
+        for bind in &binds {
+            q = bind_value(q, bind);
+        }
+        let rows = q.bind(page_size).bind(offset).fetch_all(&self.pool).await?;
+        let mut posts = Vec::new();
+        for row in &rows {
+            posts.push(map_post_row(row)?);
+        }
+        Ok((posts, total))
+    }
+
+    pub async fn attachments_for_parent(&self, parent: i64) -> Result<Vec<Post>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {cols} FROM {contents} c LEFT JOIN {users} u ON c.authorId = u.uid \
+             WHERE c.type = 'attachment' AND c.parent = ? ORDER BY c.created ASC, c.cid ASC",
+            cols = content_cols(self),
+            contents = self.table("contents"),
+            users = self.table("users"),
+        );
+        let rows = sqlx::query(&sql).bind(parent).fetch_all(&self.pool).await?;
+        let mut posts = Vec::new();
+        for row in &rows {
+            posts.push(map_post_row(row)?);
+        }
+        Ok(posts)
+    }
+
+    pub async fn unattached_attachments(&self, author: Option<i64>) -> Result<Vec<Post>, sqlx::Error> {
+        let mut sql = format!(
+            "SELECT {cols} FROM {contents} c LEFT JOIN {users} u ON c.authorId = u.uid \
+             WHERE c.type = 'attachment' AND c.parent = 0",
+            cols = content_cols(self),
+            contents = self.table("contents"),
+            users = self.table("users"),
+        );
+        if author.is_some() {
+            sql.push_str(" AND c.authorId = ?");
+        }
+        sql.push_str(" ORDER BY c.created DESC, c.cid DESC");
+        let mut q = sqlx::query(&sql);
+        if let Some(uid) = author {
+            q = q.bind(uid);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        let mut posts = Vec::new();
+        for row in &rows {
+            posts.push(map_post_row(row)?);
+        }
+        Ok(posts)
+    }
+
+    pub async fn count_published_posts(&self, author: i64) -> Result<i64, sqlx::Error> {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM {} WHERE type = 'post' AND status = 'publish' AND authorId = ?",
+            self.table("contents")
+        );
+        let row = sqlx::query(&sql).bind(author).fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(|r| col_i64(r, "n").unwrap_or(0)).unwrap_or(0))
+    }
+
+    pub async fn count_approved_comments_for(&self, owner: i64) -> Result<i64, sqlx::Error> {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM {} WHERE ownerId = ? AND status = 'approved'",
+            self.table("comments")
+        );
+        let row = sqlx::query(&sql).bind(owner).fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(|r| col_i64(r, "n").unwrap_or(0)).unwrap_or(0))
+    }
+
+    pub async fn recent_published_posts(&self, author: i64, limit: i64) -> Result<Vec<Post>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {cols} FROM {contents} c LEFT JOIN {users} u ON c.authorId = u.uid \
+             WHERE c.type = 'post' AND c.status = 'publish' AND c.authorId = ? \
+             ORDER BY c.created DESC, c.cid DESC LIMIT ?",
+            cols = content_cols(self),
+            contents = self.table("contents"),
+            users = self.table("users"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(author)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut posts = Vec::new();
+        for row in &rows {
+            posts.push(map_post_row(row)?);
+        }
+        attach_terms(self, &mut posts).await?;
+        Ok(posts)
+    }
+
+    pub async fn recent_comments_for(&self, owner: i64, limit: i64) -> Result<Vec<Comment>, sqlx::Error> {
+        let sql = format!(
+            "SELECT coid, cid, created, author, authorId, ownerId, mail, url, ip, text, type, status, parent \
+             FROM {} WHERE ownerId = ? ORDER BY created DESC, coid DESC LIMIT ?",
+            self.table("comments")
+        );
+        let rows = sqlx::query(&sql)
+            .bind(owner)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(map_comment_row).collect())
+    }
+}
+
+#[derive(Clone)]
+pub struct ManageFilter {
+    pub kind: String,
+    pub tab: String,
+    pub author: Option<i64>,
+    pub category: Option<i64>,
+    pub keywords: String,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+pub struct CommentFilter {
+    pub status: String,
+    pub cid: Option<i64>,
+    pub author: Option<i64>,
+    pub keywords: String,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+enum SqlBind {
+    I64(i64),
+    Text(String),
+}
+
+pub struct EditorSave {
+    pub input: ContentInput,
+    pub fields: Option<FieldSave>,
+    pub attachments: Option<Vec<i64>>,
+    pub attachment_parent: i64,
+    pub delete_revision_of: Option<i64>,
+    pub actor_uid: i64,
+    pub actor_is_editor: bool,
+}
+
+pub struct FieldSave {
+    pub fields: Vec<FieldInput>,
+    pub loaded: Vec<String>,
+    pub loaded_submitted: bool,
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    Db(sqlx::Error),
+    Invalid(&'static str),
+}
+
+impl From<sqlx::Error> for SaveError {
+    fn from(value: sqlx::Error) -> Self {
+        SaveError::Db(value)
+    }
 }
 
 pub fn attachment_text(name: &str, path: &str, size: i64, ext: &str, mime: &str) -> String {
@@ -1301,91 +1598,6 @@ async fn last_id(db: &Db, id: i64, table: &str, col: &str) -> Result<i64, sqlx::
         .unwrap_or(0))
 }
 
-async fn unique_slug(db: &Db, cid: i64, wanted: &str, title: &str) -> Result<String, sqlx::Error> {
-    let base = {
-        let raw = if wanted.trim().is_empty() {
-            slugify(title)
-        } else {
-            clean_slug(wanted)
-        };
-        if raw.is_empty() {
-            cid.to_string()
-        } else {
-            raw
-        }
-    };
-    let mut candidate = trunc(&base, 140);
-    for n in 0..20 {
-        if n > 0 {
-            candidate = trunc(&format!("{base}-{cid}"), 150);
-        }
-        let sql = format!(
-            "SELECT cid FROM {} WHERE slug = ? AND cid <> ? LIMIT 1",
-            db.table("contents")
-        );
-        let row = sqlx::query(&sql)
-            .bind(&candidate)
-            .bind(cid)
-            .fetch_optional(&db.pool)
-            .await?;
-        if row.is_none() {
-            return Ok(candidate);
-        }
-    }
-    Ok(cid.to_string())
-}
-
-async fn replace_terms(
-    db: &Db,
-    cid: i64,
-    categories: &[i64],
-    tags: &[String],
-) -> Result<(), sqlx::Error> {
-    let old = related_mids(db, cid).await?;
-    let sql = format!("DELETE FROM {} WHERE cid = ?", db.table("relationships"));
-    sqlx::query(&sql).bind(cid).execute(&db.pool).await?;
-    let mut mids = categories.to_vec();
-    for name in tags {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let mid = if let Some(mid) = db.meta_by_name("tag", name).await? {
-            mid
-        } else {
-            db.save_meta(&MetaInput {
-                mid: None,
-                name: name.to_string(),
-                slug: String::new(),
-                kind: "tag".into(),
-                description: String::new(),
-                parent: 0,
-            })
-            .await?
-        };
-        if !mids.contains(&mid) {
-            mids.push(mid);
-        }
-    }
-    for mid in &mids {
-        let sql = format!(
-            "INSERT INTO {} (cid, mid) VALUES (?, ?)",
-            db.table("relationships")
-        );
-        let _ = sqlx::query(&sql).bind(cid).bind(mid).execute(&db.pool).await;
-    }
-    let mut touch = old;
-    for mid in mids {
-        if !touch.contains(&mid) {
-            touch.push(mid);
-        }
-    }
-    for mid in touch {
-        recount_meta(db, mid).await?;
-    }
-    Ok(())
-}
-
 async fn related_mids(db: &Db, cid: i64) -> Result<Vec<i64>, sqlx::Error> {
     let sql = format!(
         "SELECT mid FROM {} WHERE cid = ?",
@@ -1555,15 +1767,13 @@ pub fn trackback_targets(raw: &str) -> Vec<String> {
     out
 }
 
+/// 字段名沿用 Typecho 的宽松规则：非空、不超过 150 字符、不含控制字符。
+/// 允许旧库中已经存在的连字符/点/中文等名称，避免编辑标题时误拒整篇保存。
 pub fn field_name_ok(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    let name = name.trim();
+    !name.is_empty()
+        && name.chars().count() <= 150
+        && !name.chars().any(|c| c.is_control())
 }
 
 async fn count_where(db: &Db, sql: &str, uid: i64) -> Result<i64, sqlx::Error> {
@@ -1574,9 +1784,46 @@ async fn count_where(db: &Db, sql: &str, uid: i64) -> Result<i64, sqlx::Error> {
         .unwrap_or(0))
 }
 
+fn float_cast(dialect: &crate::db::Dialect) -> &'static str {
+    match dialect {
+        crate::db::Dialect::Mysql => "CAST(float_value AS CHAR)",
+        crate::db::Dialect::Sqlite => "CAST(float_value AS TEXT)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::trackback_targets;
+    use super::{field_name_ok, float_cast, like_pattern, trackback_targets};
+
+    #[test]
+    fn float_cast_uses_real_mysql_target_type() {
+        assert_eq!(
+            float_cast(&crate::db::Dialect::Mysql),
+            "CAST(float_value AS CHAR)"
+        );
+        assert_eq!(
+            float_cast(&crate::db::Dialect::Sqlite),
+            "CAST(float_value AS TEXT)"
+        );
+    }
+
+    #[test]
+    fn field_names_allow_legacy_typecho_names() {
+        for ok in ["title", "seo-title", "a.b", "封面", "_x1", "A B"] {
+            assert!(field_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "   ", "a\nb", "a\0b"] {
+            assert!(!field_name_ok(bad), "{bad:?}");
+        }
+        let too_long = "a".repeat(151);
+        assert!(!field_name_ok(&too_long));
+    }
+
+    #[test]
+    fn like_pattern_escapes_with_exclamation_not_mysql_backslash() {
+        assert_eq!(like_pattern("50%_a!b"), "%50!%!_a!!b%");
+        assert!(!like_pattern("_").contains('\\'));
+    }
 
     #[test]
     fn trackback_keeps_unique_http_lines() {
@@ -1589,6 +1836,651 @@ mod tests {
             ]
         );
     }
+}
+
+type WriteTx<'a> = sqlx::Transaction<'a, sqlx::Any>;
+
+fn stored_kind(kind: &str) -> &str {
+    match kind {
+        "page" | "attachment" | "post" | "post_draft" | "page_draft" => kind,
+        _ => "post",
+    }
+}
+
+async fn save_content_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    input: &ContentInput,
+) -> Result<i64, sqlx::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let title = trunc(&input.title, 150);
+    let password = trunc(&input.password, 32);
+    let kind = stored_kind(&input.kind);
+    let status = normalize_status(&input.status);
+    let yes = |b: bool| if b { "1" } else { "0" };
+    let order = db.order_col();
+    let cid = if let Some(cid) = input.cid {
+        let sql = format!(
+            "UPDATE {} SET title = ?, slug = ?, created = ?, modified = ?, text = ?, {order} = ?, \
+             authorId = ?, type = ?, status = ?, password = ?, allowComment = ?, allowPing = ?, \
+             allowFeed = ?, parent = ? WHERE cid = ?",
+            db.table("contents")
+        );
+        let done = sqlx::query(&sql)
+            .bind(&title)
+            .bind(trunc(&input.slug, 150))
+            .bind(input.created)
+            .bind(now)
+            .bind(&input.text)
+            .bind(input.sort_order)
+            .bind(input.author_id)
+            .bind(kind)
+            .bind(status)
+            .bind(empty_null(&password))
+            .bind(yes(input.allow_comment))
+            .bind(yes(input.allow_ping))
+            .bind(yes(input.allow_feed))
+            .bind(input.parent)
+            .bind(cid)
+            .execute(&mut **tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            // MySQL 默认 affected rows 对“值未变化”的 UPDATE 返回 0，不能据此判不存在；
+            // 只有记录确实不存在（被并发删除）才报错。
+            let exists_sql = format!("SELECT cid FROM {} WHERE cid = ?", db.table("contents"));
+            let exists = sqlx::query(&exists_sql)
+                .bind(cid)
+                .fetch_optional(&mut **tx)
+                .await?;
+            if exists.is_none() {
+                return Err(sqlx::Error::RowNotFound);
+            }
+        }
+        cid
+    } else {
+        let sql = format!(
+            "INSERT INTO {} (title, slug, created, modified, text, {order}, authorId, template, type, status, password, commentsNum, allowComment, allowPing, allowFeed, parent) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?, ?, ?, ?)",
+            db.table("contents")
+        );
+        let slug = if input.slug.trim().is_empty() {
+            format!("tmp-{now}")
+        } else {
+            trunc(&input.slug, 150)
+        };
+        let res = sqlx::query(&sql)
+            .bind(&title)
+            .bind(&slug)
+            .bind(input.created)
+            .bind(now)
+            .bind(&input.text)
+            .bind(input.sort_order)
+            .bind(input.author_id)
+            .bind(kind)
+            .bind(status)
+            .bind(empty_null(&password))
+            .bind(yes(input.allow_comment))
+            .bind(yes(input.allow_ping))
+            .bind(yes(input.allow_feed))
+            .bind(input.parent)
+            .execute(&mut **tx)
+            .await?;
+        last_id_tx(db, tx, res.last_insert_id().unwrap_or(0), "contents", "cid").await?
+    };
+    let slug = unique_slug_tx(db, tx, cid, &input.slug, &title).await?;
+    let sql = format!("UPDATE {} SET slug = ? WHERE cid = ?", db.table("contents"));
+    sqlx::query(&sql)
+        .bind(&slug)
+        .bind(cid)
+        .execute(&mut **tx)
+        .await?;
+    if kind != "attachment" {
+        replace_terms_tx(db, tx, cid, &input.categories, &input.tags).await?;
+    }
+    Ok(cid)
+}
+
+async fn last_id_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    id: i64,
+    table: &str,
+    col: &str,
+) -> Result<i64, sqlx::Error> {
+    if id > 0 {
+        return Ok(id);
+    }
+    let sql = format!("SELECT MAX({col}) AS n FROM {}", db.table(table));
+    let row = sqlx::query(&sql).fetch_optional(&mut **tx).await?;
+    Ok(row
+        .as_ref()
+        .map(|r| col_i64(r, "n").unwrap_or(0))
+        .unwrap_or(0))
+}
+
+async fn unique_slug_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    cid: i64,
+    wanted: &str,
+    title: &str,
+) -> Result<String, sqlx::Error> {
+    let base = {
+        let raw = if wanted.trim().is_empty() {
+            slugify(title)
+        } else {
+            clean_slug(wanted)
+        };
+        if raw.is_empty() {
+            cid.to_string()
+        } else {
+            raw
+        }
+    };
+    let mut candidate = trunc(&base, 140);
+    for n in 0..20 {
+        if n > 0 {
+            candidate = trunc(&format!("{base}-{cid}"), 150);
+        }
+        let sql = format!(
+            "SELECT cid FROM {} WHERE slug = ? AND cid <> ? LIMIT 1",
+            db.table("contents")
+        );
+        let row = sqlx::query(&sql)
+            .bind(&candidate)
+            .bind(cid)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if row.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Ok(cid.to_string())
+}
+
+async fn replace_terms_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    cid: i64,
+    categories: &[i64],
+    tags: &[String],
+) -> Result<(), sqlx::Error> {
+    let old = related_mids_tx(db, tx, cid).await?;
+    let sql = format!("DELETE FROM {} WHERE cid = ?", db.table("relationships"));
+    sqlx::query(&sql).bind(cid).execute(&mut **tx).await?;
+    let mut mids = categories.to_vec();
+    for name in tags {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mid = if let Some(mid) = meta_by_name_tx(db, tx, "tag", name).await? {
+            mid
+        } else {
+            save_tag_tx(db, tx, name).await?
+        };
+        if !mids.contains(&mid) {
+            mids.push(mid);
+        }
+    }
+    for mid in &mids {
+        let sql = format!(
+            "INSERT INTO {} (cid, mid) VALUES (?, ?)",
+            db.table("relationships")
+        );
+        sqlx::query(&sql)
+            .bind(cid)
+            .bind(mid)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let mut touch = old;
+    for mid in mids {
+        if !touch.contains(&mid) {
+            touch.push(mid);
+        }
+    }
+    for mid in touch {
+        recount_meta_tx(db, tx, mid).await?;
+    }
+    Ok(())
+}
+
+async fn related_mids_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    cid: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let sql = format!("SELECT mid FROM {} WHERE cid = ?", db.table("relationships"));
+    let rows = sqlx::query(&sql).bind(cid).fetch_all(&mut **tx).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| col_i64(r, "mid").ok())
+        .collect())
+}
+
+async fn meta_by_name_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    kind: &str,
+    name: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let sql = format!(
+        "SELECT mid FROM {} WHERE type = ? AND name = ? LIMIT 1",
+        db.table("metas")
+    );
+    let row = sqlx::query(&sql)
+        .bind(kind)
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.and_then(|r| col_i64(&r, "mid").ok()))
+}
+
+async fn save_tag_tx(db: &Db, tx: &mut WriteTx<'_>, name: &str) -> Result<i64, sqlx::Error> {
+    let name = trunc(name, 150);
+    let slug = {
+        let raw = slugify(&name);
+        if raw.is_empty() {
+            format!("m-{}", chrono::Utc::now().timestamp())
+        } else {
+            trunc(&raw, 150)
+        }
+    };
+    let order = db.order_col();
+    let sql = format!(
+        "INSERT INTO {} (name, slug, type, description, count, {order}, parent) VALUES (?, ?, 'tag', '', 0, 0, 0)",
+        db.table("metas")
+    );
+    let res = sqlx::query(&sql)
+        .bind(&name)
+        .bind(&slug)
+        .execute(&mut **tx)
+        .await?;
+    last_id_tx(db, tx, res.last_insert_id().unwrap_or(0), "metas", "mid").await
+}
+
+async fn recount_meta_tx(db: &Db, tx: &mut WriteTx<'_>, mid: i64) -> Result<(), sqlx::Error> {
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM {rel} r JOIN {contents} c ON r.cid = c.cid \
+         WHERE r.mid = ? AND c.type = 'post' AND c.status = 'publish'",
+        rel = db.table("relationships"),
+        contents = db.table("contents"),
+    );
+    let row = sqlx::query(&sql).bind(mid).fetch_optional(&mut **tx).await?;
+    let n = row
+        .as_ref()
+        .map(|r| col_i64(r, "n").unwrap_or(0))
+        .unwrap_or(0);
+    let sql = format!("UPDATE {} SET count = ? WHERE mid = ?", db.table("metas"));
+    sqlx::query(&sql)
+        .bind(n)
+        .bind(mid)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub fn validate_fields(fields: &[FieldInput]) -> Result<(), SaveError> {
+    for field in fields {
+        if field.name.trim().is_empty() {
+            continue;
+        }
+        if !field_name_ok(field.name.trim()) {
+            return Err(SaveError::Invalid("字段名不合法"));
+        }
+        match field.kind.as_str() {
+            "int" => {
+                field
+                    .value
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| SaveError::Invalid("整数字段无法解析"))?;
+            }
+            "float" => {
+                field
+                    .value
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| SaveError::Invalid("小数字段无法解析"))?;
+            }
+            "json" => {
+                serde_json::from_str::<serde_json::Value>(field.value.trim())
+                    .map_err(|_| SaveError::Invalid("JSON 字段无法解析"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn apply_fields_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    cid: i64,
+    fields: &[FieldInput],
+    loaded: &[String],
+    loaded_submitted: bool,
+) -> Result<(), SaveError> {
+    validate_fields(fields)?;
+    let mysql = db.dialect == crate::db::Dialect::Mysql;
+    let mut kept = Vec::new();
+    for field in fields {
+        let name = field.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        kept.push(name.to_string());
+        let kind = match field.kind.as_str() {
+            "int" | "float" | "json" => field.kind.as_str(),
+            _ => "str",
+        };
+        let (str_value, int_value, float_value) = match kind {
+            "int" => (
+                None,
+                field.value.trim().parse::<i64>().unwrap_or(0),
+                0.0,
+            ),
+            "float" => (
+                None,
+                0,
+                field.value.trim().parse::<f64>().unwrap_or(0.0),
+            ),
+            "json" => (Some(field.value.trim().to_string()), 0, 0.0),
+            _ => (Some(field.value.clone()), 0, 0.0),
+        };
+        // MySQL 默认排序规则大小写不敏感：命中原字段后用 SET name 规范大小写，
+        // 避免后续按精确大小写判断“已删除”时把刚更新的字段删掉。
+        let exists_sql = if mysql {
+            format!(
+                "SELECT name FROM {} WHERE cid = ? AND LOWER(name) = LOWER(?) LIMIT 1",
+                db.table("fields")
+            )
+        } else {
+            format!(
+                "SELECT name FROM {} WHERE cid = ? AND name = ? LIMIT 1",
+                db.table("fields")
+            )
+        };
+        let exists = sqlx::query(&exists_sql)
+            .bind(cid)
+            .bind(name)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if let Some(row) = exists {
+            let stored_name = col_str(&row, "name");
+            if mysql {
+                let sql = format!(
+                    "UPDATE {} SET name = ?, type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
+                    db.table("fields")
+                );
+                sqlx::query(&sql)
+                    .bind(trunc(name, 150))
+                    .bind(kind)
+                    .bind(str_value)
+                    .bind(int_value)
+                    .bind(float_value)
+                    .bind(cid)
+                    .bind(&stored_name)
+                    .execute(&mut **tx)
+                    .await?;
+                // 记录旧存储名：MySQL 排序规则可能把重音/大小写不同的两个名字视为同一行，
+                // 后续按 loaded 清理时不能把这个刚更新的字段删掉。
+                kept.push(stored_name);
+            } else {
+                let sql = format!(
+                    "UPDATE {} SET type = ?, str_value = ?, int_value = ?, float_value = ? WHERE cid = ? AND name = ?",
+                    db.table("fields")
+                );
+                sqlx::query(&sql)
+                    .bind(kind)
+                    .bind(str_value)
+                    .bind(int_value)
+                    .bind(float_value)
+                    .bind(cid)
+                    .bind(name)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        } else {
+            let sql = format!(
+                "INSERT INTO {} (cid, name, type, str_value, int_value, float_value) VALUES (?, ?, ?, ?, ?, ?)",
+                db.table("fields")
+            );
+            sqlx::query(&sql)
+                .bind(cid)
+                .bind(trunc(name, 150))
+                .bind(kind)
+                .bind(str_value)
+                .bind(int_value)
+                .bind(float_value)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    if loaded_submitted {
+        for name in loaded {
+            let still_kept = if mysql {
+                kept.iter().any(|kept_name| kept_name.eq_ignore_ascii_case(name))
+            } else {
+                kept.iter().any(|kept_name| kept_name == name)
+            };
+            if still_kept {
+                continue;
+            }
+            let sql = format!(
+                "DELETE FROM {} WHERE cid = ? AND name = ?",
+                db.table("fields")
+            );
+            sqlx::query(&sql)
+                .bind(cid)
+                .bind(name)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn attach_files_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    parent: i64,
+    ids: &[i64],
+    actor_uid: i64,
+    actor_is_editor: bool,
+) -> Result<(), sqlx::Error> {
+    let order = db.order_col();
+    for (index, cid) in ids.iter().enumerate() {
+        // 非编辑只能挂自己的、尚未归档或已属于本文的附件；越权/不存在让整个保存回滚。
+        // 先查归属再 UPDATE：MySQL 对值未变化的 UPDATE 返回 0 affected rows，不能拿它判越权。
+        // 非编辑允许：① 附件本来就挂在本文章（即使是编辑上传的，作者编辑时需保留）；② 自己上传且尚未归档的附件。
+        let check = if actor_is_editor {
+            format!(
+                "SELECT cid FROM {} WHERE cid = ? AND type = 'attachment'",
+                db.table("contents")
+            )
+        } else {
+            format!(
+                "SELECT cid FROM {} WHERE cid = ? AND type = 'attachment' AND (parent = ? OR (authorId = ? AND parent = 0))",
+                db.table("contents")
+            )
+        };
+        let mut q = sqlx::query(&check).bind(cid);
+        if !actor_is_editor {
+            q = q.bind(parent).bind(actor_uid);
+        }
+        if q.fetch_optional(&mut **tx).await?.is_none() {
+            return Err(sqlx::Error::Protocol("附件不存在或无权操作".into()));
+        }
+        let sql = if actor_is_editor {
+            format!(
+                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment'",
+                db.table("contents")
+            )
+        } else {
+            format!(
+                "UPDATE {} SET parent = ?, status = 'publish', {order} = ? WHERE cid = ? AND type = 'attachment' AND (parent = ? OR (authorId = ? AND parent = 0))",
+                db.table("contents")
+            )
+        };
+        let mut q = sqlx::query(&sql).bind(parent).bind((index as i64) + 1).bind(cid);
+        if !actor_is_editor {
+            q = q.bind(parent).bind(actor_uid);
+        }
+        q.execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn delete_revision_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    parent: i64,
+) -> Result<(), sqlx::Error> {
+    let sql = format!(
+        "SELECT cid FROM {} WHERE parent = ? AND (type = 'post_draft' OR type = 'page_draft') ORDER BY cid DESC LIMIT 1",
+        db.table("contents")
+    );
+    let row = sqlx::query(&sql).bind(parent).fetch_optional(&mut **tx).await?;
+    let Some(revision) = row.and_then(|r| col_i64(&r, "cid").ok()) else {
+        return Ok(());
+    };
+    delete_revision_cid_tx(db, tx, parent, revision).await
+}
+
+/// 精确删除指定修订稿（必须确实挂在 parent 下且是 draft 类型），连同它的关系和评论一并清理。
+async fn delete_revision_cid_tx(
+    db: &Db,
+    tx: &mut WriteTx<'_>,
+    parent: i64,
+    revision: i64,
+) -> Result<(), sqlx::Error> {
+    let exists = format!(
+        "SELECT cid FROM {} WHERE cid = ? AND parent = ? AND (type = 'post_draft' OR type = 'page_draft')",
+        db.table("contents")
+    );
+    let found = sqlx::query(&exists)
+        .bind(revision)
+        .bind(parent)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if found.is_none() {
+        return Ok(());
+    }
+    let mids = related_mids_tx(db, tx, revision).await?;
+    for table in ["relationships", "comments", "fields", "contents"] {
+        let sql = format!("DELETE FROM {} WHERE cid = ?", db.table(table));
+        sqlx::query(&sql).bind(revision).execute(&mut **tx).await?;
+    }
+    for mid in mids {
+        recount_meta_tx(db, tx, mid).await?;
+    }
+    Ok(())
+}
+
+fn manage_where(db: &Db, filter: &ManageFilter) -> (String, Vec<SqlBind>) {
+    let draft = format!("{}_draft", filter.kind);
+    let mut sql = String::from("(c.type = ? OR c.type = ?)");
+    let mut binds = vec![SqlBind::Text(filter.kind.clone()), SqlBind::Text(draft.clone())];
+    match filter.tab.as_str() {
+        "draft" => {
+            sql.push_str(" AND (c.status = 'draft' OR c.type = ?)");
+            binds.push(SqlBind::Text(draft));
+        }
+        "waiting" => sql.push_str(" AND c.type = ? AND c.status = 'waiting' AND c.type NOT LIKE '%_draft'"),
+        _ => sql.push_str(
+            " AND c.type = ? AND c.status <> 'waiting' AND c.status <> 'draft' AND c.type NOT LIKE '%_draft'",
+        ),
+    }
+    if filter.tab != "draft" {
+        binds.push(SqlBind::Text(filter.kind.clone()));
+    }
+    if let Some(uid) = filter.author {
+        sql.push_str(" AND c.authorId = ?");
+        binds.push(SqlBind::I64(uid));
+    }
+    if let Some(mid) = filter.category {
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM {} r WHERE r.cid = c.cid AND r.mid = ?)",
+            db.table("relationships")
+        ));
+        binds.push(SqlBind::I64(mid));
+    }
+    push_keywords(&mut sql, &mut binds, "c.title", &filter.keywords);
+    (sql, binds)
+}
+
+fn comment_where(filter: &CommentFilter) -> (String, Vec<SqlBind>) {
+    let mut sql = String::from("c.status = ?");
+    let mut binds = vec![SqlBind::Text(filter.status.clone())];
+    if let Some(cid) = filter.cid {
+        sql.push_str(" AND c.cid = ?");
+        binds.push(SqlBind::I64(cid));
+    }
+    if let Some(uid) = filter.author {
+        sql.push_str(" AND COALESCE(p.authorId, c.ownerId) = ?");
+        binds.push(SqlBind::I64(uid));
+    }
+    let words: Vec<&str> = filter.keywords.split_whitespace().collect();
+    if !words.is_empty() {
+        sql.push_str(" AND ((");
+        for (i, word) in words.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(" AND ");
+            }
+            sql.push_str("LOWER(c.text) LIKE ? ESCAPE '!'");
+            binds.push(SqlBind::Text(like_pattern(word)));
+        }
+        sql.push_str(") OR (");
+        for (i, word) in words.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(" AND ");
+            }
+            sql.push_str("LOWER(c.author) LIKE ? ESCAPE '!'");
+            binds.push(SqlBind::Text(like_pattern(word)));
+        }
+        sql.push_str("))");
+    }
+    (sql, binds)
+}
+
+fn push_keywords(sql: &mut String, binds: &mut Vec<SqlBind>, column: &str, keywords: &str) {
+    for word in keywords.split_whitespace() {
+        sql.push_str(&format!(" AND LOWER({column}) LIKE ? ESCAPE '!'"));
+        binds.push(SqlBind::Text(like_pattern(word)));
+    }
+}
+
+fn like_pattern(word: &str) -> String {
+    let mut out = String::from("%");
+    for ch in word.to_lowercase().chars() {
+        if matches!(ch, '%' | '_' | '!') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn bind_value<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    bind: &'q SqlBind,
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+    match bind {
+        SqlBind::I64(v) => query.bind(*v),
+        SqlBind::Text(v) => query.bind(v.as_str()),
+    }
+}
+
+async fn fetch_count(db: &Db, sql: &str, binds: &[SqlBind]) -> Result<i64, sqlx::Error> {
+    let mut q = sqlx::query(sql);
+    for bind in binds {
+        q = bind_value(q, bind);
+    }
+    let row = q.fetch_optional(&db.pool).await?;
+    Ok(row.as_ref().map(|r| col_i64(r, "n").unwrap_or(0)).unwrap_or(0))
 }
 
 async fn attach_terms(db: &Db, posts: &mut [Post]) -> Result<(), sqlx::Error> {

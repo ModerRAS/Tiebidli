@@ -1,6 +1,6 @@
 # 架构
 
-Tiebidli 读取 Typecho 1.2 的表，提供公开站、评论/引用写入、XML-RPC 和最小后台。不在进程里迁移 schema。
+Tiebidli 读取 Typecho 1.2 的表，提供公开站、评论/引用写入、XML-RPC 和最小后台。公开浏览不改 schema。管理员启用 Access 或 Links 时，才补上对应的表、索引或 `contents.views`。
 
 ```mermaid
 flowchart LR
@@ -94,14 +94,14 @@ flowchart LR
 
 用户列表在 `/admin/manage-users.php`。用户名链到 `/admin/user.php?uid=`，标题旁的「新增」打开没有 `uid` 的 `/admin/user.php`。表单提交到 `/action/users-edit`，`do` 为 `insert` 或 `update`。编辑时用户名不可改，密码留空则不修改。校验文案与 `Widget\Users\Edit` 一致。删除自己或最后一位管理员时提示「没有用户被删除」。
 
-文章和页面列表同时读 `post` / `page` 以及 Typecho 的 `post_draft` / `page_draft`。类型以 `_draft` 结尾的行归到「草稿」，徽章也是「草稿」，不会出现在「可用」里。新建表单不提交 `cid=0`；保存时 `cid` 小于等于 0 按新建处理。侧栏「最新文章」对有密码的文章显示「密码保护的文章」，链接仍指向原文。没有标签时不输出 `none`，也不显示「标签」一行。
+文章和页面列表同时读 `post` / `page` 以及 Typecho 的 `post_draft` / `page_draft`。类型以 `_draft` 结尾的行归到「草稿」，徽章也是「草稿」，不会出现在「可用」里。列表按数据库计数和翻页，每页 20 条，不再先截取最近 500 条或 300 条。已发布内容保存草稿时写入 `parent` 指向原文的修订稿；编辑页显示修订稿，附件仍挂在原文上。发布修订稿会更新原文并删除修订稿。丢弃草稿只删除修订稿。新建表单不提交 `cid=0`；保存时 `cid` 小于等于 0 按新建处理。侧栏「最新文章」对有密码的文章显示「密码保护的文章」，链接仍指向原文。没有标签时不输出 `none`，也不显示「标签」一行。
 
-`/admin/backup.php` 对照 `Widget\Backup`。导出 contents、comments、metas、relationships、users、fields，不导出 options。每条记录是 `pack('vvV')`、JSON 字段长度、字段原文和 md5，整份文件以 `%TYPECHO_BACKUP_0001%` 开头和结尾。`FILE` 版本按 6 字节头读取。未知类型号跳过，这样带插件数据块的旧备份仍能恢复核心表。解析完整份文件后才写入；解析失败时不改现有数据。恢复到第一条管理员记录时重写登录 cookie。导出默认只下载。勾选「同时在服务器留一份」后，才在 `BACKUP_DIR`（默认 `./usr/backups`）留一份同名 `.dat`，页面可以下载或删除。下载和删除走 `/index.php/action/backup`，并校验 `_`。
+`/admin/backup.php` 对照 `Widget\Backup`。导出 contents、comments、metas、relationships、users、fields，不导出 options，也不包含插件表、`contents.views`、上传文件、主题文件和运行配置。页面写明整站恢复所需材料和回滚影响。每条记录是 `pack('vvV')`、JSON 字段长度、字段原文和 md5，整份文件以 `%TYPECHO_BACKUP_0001%` 开头和结尾。`FILE` 版本按 6 字节头读取。未知类型号跳过，这样带插件数据块的旧备份仍能恢复核心表。解析完整份文件后才写入；解析失败时不改现有数据。恢复到第一条管理员记录时重写登录 cookie。导出默认只下载。勾选「同时在服务器留一份」后，才在 `BACKUP_DIR`（默认 `./usr/backups`）留一份同名 `.dat`，页面可以下载或删除。下载和删除走 `/index.php/action/backup`，并校验 `_`。
 
 ## 测试
 
 
-`cargo test` 用官方 SQLite 安装脚本建临时库。覆盖公开路由、`rewrite=0/1` 下每类路径的生成和 301、RSS/Atom/RSS 1.0、评论分页、密码 cookie 前缀、附件下载、trackback、pingback、XML-RPC、后台 `.php` 路径和 `/action/` 地址，个人设置校验、评论行内编辑和回复、未保存预览、自定义字段，以及分类编辑、合并、删除后子分类上移、文件编辑和撰写页附件挂靠，外观启用、默认外观的 LOGO 和侧栏，备份导出后从服务器和上传两条路径恢复，以及 HelloWorld 的启用、配置和禁用，用户列表进入独立的新增和编辑页。另有一条集成测试确认 `post_draft` / `page_draft` 出现在草稿列表、`cid=0` 按新建发布、侧栏密码标题和空标签。永久链接预设的生成和匹配在 `router` 单元测试里。
+`cargo test` 用官方 SQLite 安装脚本建临时库。覆盖公开路由、`rewrite=0/1` 下每类路径的生成和 301、RSS/Atom/RSS 1.0、评论分页、密码 cookie 前缀、附件下载、trackback、pingback、XML-RPC、后台 `.php` 路径和 `/action/` 地址，个人设置校验、评论行内编辑和回复、未保存预览、自定义字段，以及分类编辑、合并、删除后子分类上移、文件编辑和撰写页附件挂靠，外观启用、默认外观的 LOGO 和侧栏，备份导出后从服务器和上传两条路径恢复，以及 HelloWorld 的启用、配置和禁用，用户列表进入独立的新增和编辑页。另有一条集成测试确认 `post_draft` / `page_draft` 出现在草稿列表、`cid=0` 按新建发布、侧栏密码标题和空标签。`tests/cutover.rs` 覆盖修订稿保存与丢弃、字段原文和失败回滚、浏览不改表、Access 启停，以及超出旧上限后的后台搜索和翻页。MySQL 字段往返只在设置了 `TIEBIDLI_MYSQL_URL` 时运行。永久链接预设的生成和匹配在 `router` 单元测试里。
 
 ## 预期做不到
 

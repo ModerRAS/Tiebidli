@@ -1,8 +1,8 @@
 # Tiebidli
 
-用 Rust 和 Axum 写的 Typecho 1.2 博客引擎，直接读取已经装好的数据库。不改表结构。公开站、XML-RPC 和最小后台都在这一版里。
+用 Rust 和 Axum 写的 Typecho 1.2 博客引擎，直接读取已经装好的数据库。公开浏览不改表结构。公开站、XML-RPC 和最小后台都在这一版里。
 
-表结构以 Typecho `v1.2.1` 的 `install/Mysql.sql`、`install/SQLite.sql` 为准，副本在 `schema/`。核心表没有 `views` 列；插件加出来的列不会被查询，也不会被改掉。
+表结构以 Typecho `v1.2.1` 的 `install/Mysql.sql`、`install/SQLite.sql` 为准，副本在 `schema/`。核心表没有 `views` 列。管理员启用 Access 时，程序会补上 `access_log` 表、索引和 `contents.views`；启用 Links 时会补上 `links` 表。读者打开页面不会建表、加列或建索引。Access 启用且 `views` 列已存在时，文章和页面的浏览数才会增加。关闭 Access 后停止计数，已有浏览数保留。
 
 ## 环境变量
 
@@ -71,12 +71,13 @@ cargo test
 ## 和 1.2 对齐的行为
 
 - 列表只显示 `status=publish` 且 `created` 早于当前时间的文章。`hidden` 可以用直链打开。`private`、`draft`、`waiting` 对匿名访客不可见。
+- 已发布的文章或页面点“保存草稿”时，另存一条 `post_draft` 或 `page_draft`，`parent` 指向原文。原文、评论和原文附件保持不变。再次保存更新同一条修订稿。发布时更新原文并删除修订稿。丢弃草稿只删除修订稿。
 - 密码文章留在列表里。cookie 名是 `md5(rootUrl)` 接上 `protectPassword_{cid}`，值和明文密码一致才显示正文。
 - 正文以 `<!--markdown-->` 开头时按 Markdown 渲染，否则按空行分段。`<!--more-->` 只影响列表摘要。
 - 评论支持审核、白名单、停用词、IP 黑名单、发言间隔、分页和引用。`commentsPageBreak` 关闭时一次输出全部顶层评论。
 - 静态首页读 `frontPage=page:{cid}`。`frontPage` 不是 `recent` 且 `frontArchive` 打开时，`/blog/` 才是文章列表。
 
-后台「备份」导出文章、评论、分类、标签、关系和用户，不包含设置。文件格式与 Typecho 1.2 的 `%TYPECHO_BACKUP_0001%` 缓冲一致，可以再导入。导出默认只下载。勾选「同时在服务器留一份」后，才在 `BACKUP_DIR` 留一份 `.dat`，页面可以下载或删除。下载和删除校验 `_`。
+后台「备份」导出文章、评论、分类、标签、关系和用户。这份 `.dat` 不包含站点设置、插件表、`contents.views`、上传文件、主题文件和运行配置。文件格式与 Typecho 1.2 的 `%TYPECHO_BACKUP_0001%` 缓冲一致，可以再导入。导出默认只下载。勾选「同时在服务器留一份」后，才在 `BACKUP_DIR` 留一份 `.dat`，页面可以下载或删除。下载和删除校验 `_`。整站恢复需要同一备份点的完整数据库、上传目录、原主题、原插件和运行配置。备份点之后的新文章、评论、设置和上传文件，恢复后回到备份点。
 
 插件页列出编译进同一程序的功能。随程序带有 HelloWorld：启用后只在后台顶栏显示一句可配置的话，默认 `Hello World`，设置写在 `plugin:HelloWorld`。启用列表写在 `options.plugins`，形状与 Typecho `Plugin::export()` 相同。没有 `personalConfig` 时，个人设置页不出现插件个人设置。没有动态加载，也不扫描 `usr/plugins`，也不执行 PHP。
 

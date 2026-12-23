@@ -1176,7 +1176,10 @@ async fn show_single(
             .get(&cookie_name)
             .map(String::as_str)
             .unwrap_or("");
-        if !crate::access::already_viewed(seen, post.cid) {
+        if crate::plugins::is_active(ctx.site, "Access")
+            && crate::access::views_column_exists(&ctx.state.db).await
+            && !crate::access::already_viewed(seen, post.cid)
+        {
             if let Ok(n) = crate::access::increment_views(&ctx.state.db, post.cid).await {
                 let _ = n;
             }
@@ -1364,9 +1367,8 @@ async fn track_gif(
     let root = auth::site_root(&state.cfg.site_url, &links::site_base(&state.cfg.site_url, site));
     let ep_name = crate::auth::cookie_name(&root, crate::access::ENTRYPOINT_COOKIE);
     let set_ep: Option<(String, String)> = if write_type.trim() == "1" {
-        // 表可能被外部删掉（如 isDrop=0 后又手动启用），best-effort 补上，保证打点不 500。
-        let _ = crate::access::ensure_table(&state.db).await;
-        if !access_admin(state, site, cookies).await {
+        // 读者请求不补表。表不存在时仍返回像素，本次不写日志。
+        if !access_admin(state, site, cookies).await && crate::access::table_exists(&state.db).await {
             let url = query.get("u").map(String::as_str).unwrap_or(request_path);
             let cid = query.get("cid").and_then(|s| s.parse::<i64>().ok());
             let mid = query.get("mid").and_then(|s| s.parse::<i64>().ok());
