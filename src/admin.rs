@@ -3282,6 +3282,7 @@ async fn write_preview(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         ping_html: "",
         attachment_html: "",
         stars: 0,
+        cross_total: 0,
         cross_json: None,
     };
     match state.theme.render_single(&chrome, &view) {

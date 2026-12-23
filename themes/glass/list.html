@@ -19,7 +19,7 @@
     <div class="single-post panel panel-large box-shadow-wrap-normal">
         {% if p.thumb %}
         <div class="index-post-img">
-            <a href="{{ p.url | safe }}"><div class="item-thumb lazy" style="background-image: url({{ p.thumb | safe }})"></div></a>
+            <a href="{{ p.url | safe }}"><div class="item-thumb lazy" style="background-image: url('{{ p.thumb }}')"></div></a>
         </div>
         {% endif %}
         <div class="post-meta wrapper-lg padder-v">

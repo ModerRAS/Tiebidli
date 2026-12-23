@@ -142,6 +142,7 @@ pub struct SingleView<'a> {
     pub ping_html: &'a str,
     pub attachment_html: &'a str,
     pub stars: i64,
+    pub cross_total: usize,
     pub cross_json: Option<Value>,
 }
 
@@ -166,15 +167,31 @@ pub async fn cross_stream_json(
         .map(|c| {
             let can_edit = chrome.viewer_uid != 0
                 && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor);
-            let edit_url = if can_edit {
-                let token = crate::auth::security_token(
+            let (edit_url, delete_url) = if can_edit {
+                let edit_token = crate::auth::security_token(
                     chrome.site.get("secret"),
                     Some((chrome.viewer_auth, chrome.viewer_uid)),
-                    chrome.page_url,
+                    &format!("cross-edit:{}:edit", c.coid),
                 );
-                format!("/action/cross-edit?do=edit&coid={}&_={token}", c.coid)
+                let delete_token = crate::auth::security_token(
+                    chrome.site.get("secret"),
+                    Some((chrome.viewer_auth, chrome.viewer_uid)),
+                    &format!("cross-edit:{}:delete", c.coid),
+                );
+                (
+                    links::action_url(
+                        chrome.site,
+                        &format!("/action/cross-edit?do=edit&coid={}&_={edit_token}", c.coid),
+                        false,
+                    ),
+                    links::action_url(
+                        chrome.site,
+                        &format!("/action/cross-edit?do=delete&coid={}&_={delete_token}", c.coid),
+                        false,
+                    ),
+                )
             } else {
-                String::new()
+                (String::new(), String::new())
             };
             json!({
                 "coid": c.coid,
@@ -186,7 +203,9 @@ pub async fn cross_stream_json(
                 "iso": text::iso8601(c.created, chrome.site.timezone()),
                 "html": cross_body_html(&c.text, markdown, logged),
                 "stars": stars.get(&c.coid).copied().unwrap_or(0),
+                "text": c.text,
                 "edit_url": edit_url,
+                "delete_url": delete_url,
             })
         })
         .collect();
@@ -243,7 +262,7 @@ pub fn render_single(
     ctx["thumb"] = json!(if view.locked {
         Value::Null
     } else {
-        json!(text::first_image(&post.text, post.field_str("thumb")))
+        json!(safe_thumb(text::first_image(&post.text, post.field_str("thumb"))))
     });
     ctx["locked"] = json!(view.locked);
     ctx["password_error"] = json!(view.password_error);
@@ -256,6 +275,7 @@ pub fn render_single(
     ctx["views"] = json!(post.views.max(0));
     ctx["stars"] = json!(view.stars.max(0));
     ctx["cross_comments"] = view.cross_json.clone().unwrap_or(Value::Null);
+    ctx["cross_total"] = json!(view.cross_total);
     let html_body = if view.locked {
         String::new()
     } else if post.kind == "attachment" {
@@ -313,6 +333,36 @@ fn theme_asset_prefix(chrome: &Chrome<'_>) -> String {
     }
 }
 
+/// 缩略图只允许安全的展示地址；属性/CSS 上下文不再接受引号、括号、反斜杠或控制字符。
+fn safe_thumb(raw: Option<String>) -> Option<String> {
+    let value = raw?.trim().to_string();
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\u{27}' | '<' | '>' | '\x60' | '\\' | '(' | ')'))
+    {
+        return None;
+    }
+    if let Some(idx) = value.find(':') {
+        let scheme = value[..idx].to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// 放进 <script> 的 JSON：转义 </script> 等 HTML 解析敏感序列。
+fn script_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "null".into())
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn post_card(chrome: &Chrome<'_>, post: &Post) -> Value {
     let site = chrome.site;
     let locked = post.has_password() && !cookie_unlocks(chrome, post);
@@ -331,7 +381,7 @@ fn post_card(chrome: &Chrome<'_>, post: &Post) -> Value {
     let thumb = if locked {
         None
     } else {
-        text::first_image(&post.text, post.field_str("thumb"))
+        safe_thumb(text::first_image(&post.text, post.field_str("thumb")))
     };
     let url = links::content_path(site, post);
     let content = if locked {
@@ -563,12 +613,15 @@ fn short_agent(agent: &str) -> String {
 /// 说说正文：`[secret]…[/secret]` 仅登录可见，否则占位。
 fn cross_body_html(raw: &str, markdown: bool, logged: bool) -> String {
     let (start, end) = ("[secret]", "[/secret]");
-    if let (Some(i), Some(j)) = (raw.find(start), raw.rfind(end)) {
-        let inner = &raw[i + start.len()..j];
-        if logged {
-            return text::render_comment_html(inner, markdown);
+    if let Some(i) = raw.find(start) {
+        let after = &raw[i + start.len()..];
+        if let Some(rel) = after.find(end) {
+            let inner = &after[..rel];
+            if logged {
+                return text::render_comment_html(inner, markdown);
+            }
+            return "<p>此条为私密说说，仅发布者可见</p>".to_string();
         }
-        return "<p>此条为私密说说，仅发布者可见</p>".to_string();
     }
     text::render_comment_html(raw, markdown)
 }
@@ -623,7 +676,7 @@ fn shell(
             "url": links::content_path(site, p),
             "views": p.views.max(0),
             "date": text::format_php_date(site.get_or("postDateFormat", "Y-m-d"), p.created, site.timezone()),
-            "thumb": text::first_image(&p.text, p.field_str("thumb")),
+            "thumb": safe_thumb(text::first_image(&p.text, p.field_str("thumb"))),
         })
     }).collect();
     let random_posts: Vec<Value> = chrome.random_posts.iter().map(|p| {
@@ -633,7 +686,7 @@ fn shell(
             "url": links::content_path(site, p),
             "views": p.views.max(0),
             "date": text::format_php_date(site.get_or("postDateFormat", "Y-m-d"), p.created, site.timezone()),
-            "thumb": text::first_image(&p.text, p.field_str("thumb")),
+            "thumb": safe_thumb(text::first_image(&p.text, p.field_str("thumb"))),
         })
     }).collect();
     let friend_links: Vec<Value> = chrome.friend_links.iter().map(|l| json!({
@@ -706,9 +759,9 @@ fn shell(
             "name": t.name, "url": links::tag_path(site, t), "count": t.count,
         })).collect::<Vec<_>>(),
         "site_stats": site_stats_json(chrome),
-        "calendar_json": serde_json::to_string(&archives_list).unwrap_or_else(|_| "[]".into()),
-        "cats_json": serde_json::to_string(&categories).unwrap_or_else(|_| "[]".into()),
-        "base_json": serde_json::to_string(&base).unwrap_or_else(|_| "\"\"".into()),
+        "calendar_json": script_json(&archives_list),
+        "cats_json": script_json(&categories),
+        "base_json": script_json(&base),
         "show_archive_title": false,
         "plugin_header": crate::plugins::public_header(site),
         "plugin_footer": crate::plugins::public_footer_page(site, chrome.access_ids.0, chrome.access_ids.1),
@@ -965,7 +1018,40 @@ fn format_title(heading: &str, chrome: &Chrome<'_>, page: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::nav_labels;
+    use super::{cross_body_html, nav_labels, safe_thumb, script_json};
+
+    #[test]
+    fn cross_body_html_never_panics_on_reversed_or_unclosed_secret_tags() {
+        let reversed = cross_body_html("[/secret][secret]", false, false);
+        assert!(reversed.contains("[/secret]") || !reversed.is_empty());
+        let unclosed = cross_body_html("[secret]还没写完", true, true);
+        assert!(unclosed.contains("还没写完"), "{unclosed}");
+        let hidden = cross_body_html("前[secret]秘密[/secret]后", false, false);
+        assert!(hidden.contains("私密说说"), "{hidden}");
+        assert!(!hidden.contains("秘密"), "{hidden}");
+        let shown = cross_body_html("[secret]秘密\n第二行[/secret]", true, true);
+        assert!(shown.contains("秘密"), "{shown}");
+    }
+
+    #[test]
+    fn thumbs_and_inline_json_are_safe() {
+        for bad in [
+            Some("x\" onerror=\"alert(1)".to_string()),
+            Some("javascript:alert(1)".to_string()),
+            Some("url(https://a/b)".to_string()),
+            Some("https://a/b c".to_string()),
+            Some("".to_string()),
+            None,
+        ] {
+            assert!(safe_thumb(bad.clone()).is_none(), "{bad:?}");
+        }
+        assert_eq!(safe_thumb(Some("https://a/b.jpg".into())), Some("https://a/b.jpg".into()));
+        assert_eq!(safe_thumb(Some("/usr/uploads/a.png".into())), Some("/usr/uploads/a.png".into()));
+        let encoded = script_json(&"</script><script>alert(1)</script>");
+        assert!(!encoded.contains('<'), "{encoded}");
+        assert!(!encoded.contains('>'), "{encoded}");
+        assert!(encoded.contains("\\u003c/script"), "{encoded}");
+    }
 
     fn label(header: Option<&str>, key: &str) -> String {
         nav_labels(header)[key].as_str().unwrap_or("").to_string()

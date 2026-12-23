@@ -321,8 +321,28 @@ impl Db {
 
     pub async fn delete_comment(&self, coid: i64) -> Result<(), sqlx::Error> {
         let cid = comment_cid(self, coid).await?;
+        // 连同所有子孙回复一起删除，避免留下指向不存在父级的孤儿评论。
+        let mut pending = vec![coid];
+        let mut i = 0;
+        while i < pending.len() {
+            let sql = format!("SELECT coid FROM {} WHERE parent = ?", self.table("comments"));
+            let rows = sqlx::query(&sql)
+                .bind(pending[i])
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                if let Ok(child) = crate::db::col_i64(row, "coid") {
+                    if child > 0 && !pending.contains(&child) {
+                        pending.push(child);
+                    }
+                }
+            }
+            i += 1;
+        }
         let sql = format!("DELETE FROM {} WHERE coid = ?", self.table("comments"));
-        sqlx::query(&sql).bind(coid).execute(&self.pool).await?;
+        for id in pending {
+            sqlx::query(&sql).bind(id).execute(&self.pool).await?;
+        }
         if let Some(cid) = cid {
             refresh_comment_count(self, cid).await?;
         }

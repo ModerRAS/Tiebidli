@@ -84,8 +84,8 @@ pub struct AsideItem {
 }
 
 /// 解析 `asideItems` 字符串，返回（是否隐藏默认首页，导航项列表）。
-/// 写法与参照实现一致：配置是若干 JSON 对象片段，解析时补齐外层 `[]` 并容忍尾逗号；
-/// 非法 JSON 直接视为空列表，不抛错。`status` 为关闭类取值（`HIDE`，大小写不敏感）时跳过该项；
+/// 同时接受标准 JSON 数组（`[{"name":...}]`）和若干 JSON 对象片段（自动补外层 `[]`），
+/// 容忍尾逗号；非法 JSON 直接视为空列表，不抛错。`status` 为关闭类取值（`HIDE`，大小写不敏感）时跳过该项；
 /// `name` 为 `home` 且 `status` 为 `HIDE` 时还隐藏默认首页（与参照源码行为一致）。
 pub fn parse_aside_items(raw: &str) -> (bool, Vec<AsideItem>) {
     let mut text = raw.trim().to_string();
@@ -94,9 +94,14 @@ pub fn parse_aside_items(raw: &str) -> (bool, Vec<AsideItem>) {
     }
     while text.ends_with(',') {
         text.pop();
+        text = text.trim_end().to_string();
     }
-    let values: Vec<serde_json::Value> =
-        serde_json::from_str(&format!("[{text}]")).unwrap_or_default();
+    let parsed = if text.starts_with('[') {
+        serde_json::from_str::<Vec<serde_json::Value>>(&text)
+    } else {
+        serde_json::from_str::<Vec<serde_json::Value>>(&format!("[{text}]"))
+    };
+    let values = parsed.unwrap_or_default();
     let mut hide_home = false;
     let mut items = Vec::new();
     for value in &values {
@@ -551,7 +556,7 @@ fn glass_config_main(site: &Site, flash: &str) -> String {
     let logo = site.theme_str("logoUrl");
     let aside = site.theme_str("asideItems");
     format!(
-        r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12">{tabs}</div><div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">{flash}<form action="/action/themes-edit?config" method="post"><ul class="typecho-option"><li><label class="typecho-label" for="logoUrl">站点 LOGO 地址</label><input id="logoUrl" name="logoUrl" type="text" class="w-100" value="{logo}"><p class="description">在这里填入一个图片 URL 地址, 以在网站标题前加上一个 LOGO</p></li><li><label class="typecho-label" for="asideItems">左侧边栏自定义导航</label><textarea id="asideItems" name="asideItems" class="w-100 mono" rows="8" placeholder='{example}'>{aside}</textarea><p class="description">JSON 数组，每项含 name（名称）、link（链接）、feather（图标名，优先）或 class（图标类）、target（默认 _self）。留空则顶区只显示首页；status 填 HIDE 可隐藏该项，name 为 home 且 status 为 HIDE 时连默认首页一起隐藏。</p></li></ul><ul class="typecho-option typecho-option-submit"><li><button type="submit" class="btn primary">保存设置</button></li></ul></form></div></div>"#,
+        r#"<div class="row typecho-page-main" role="main"><div class="col-mb-12">{tabs}</div><div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">{flash}<form action="/action/themes-edit?config" method="post"><ul class="typecho-option"><li><label class="typecho-label" for="logoUrl">站点 LOGO 地址</label><input id="logoUrl" name="logoUrl" type="text" class="w-100" value="{logo}"><p class="description">在这里填入一个图片 URL 地址, 以在网站标题前加上一个 LOGO</p></li><li><label class="typecho-label" for="asideItems">左侧边栏自定义导航</label><textarea id="asideItems" name="asideItems" class="w-100 mono" rows="8" placeholder='{example}'>{aside}</textarea><p class="description">JSON 数组（[{example}]）或若干对象片段均可；每项含 name（名称）、link（链接）、feather（图标名，优先）或 class（图标类）、target（默认 _self）。留空则顶区只显示首页；status 填 HIDE 可隐藏该项，name 为 home 且 status 为 HIDE 时连默认首页一起隐藏。</p></li></ul><ul class="typecho-option typecho-option-submit"><li><button type="submit" class="btn primary">保存设置</button></li></ul></form></div></div>"#,
         tabs = tabs("config", true),
         logo = html_escape(&logo),
         aside = html_escape(&aside),
@@ -715,6 +720,19 @@ mod tests {
         assert_eq!(items[0].name, "可见");
         let (_, items) = parse_aside_items(r#"{"name": "下线", "link": "/y/", "status": "hide"}"#);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn aside_items_accepts_json_array_form() {
+        let raw = r#"[{"name": "归档", "link": "/archives/", "feather": "archive"}, {"name": "关于", "link": "/about/"}]"#;
+        let (hide, items) = parse_aside_items(raw);
+        assert!(!hide);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "归档");
+        assert_eq!(items[0].href, "/archives/");
+        assert_eq!(items[0].icon, "archive");
+        assert_eq!(items[1].name, "关于");
+        assert_eq!(items[1].target, "_self");
     }
 
     #[test]

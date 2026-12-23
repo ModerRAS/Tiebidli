@@ -208,19 +208,48 @@ async fn dispatch_inner(state: &AppState, req: Request<Body>) -> anyhow::Result<
             archives.push((year, month, ts));
         }
     }
+    // glass 专属侧栏数据只为启用 glass 外观/模板的站点查询；默认主题不多跑 4 条查询。
+    let glass = site.theme_name() == "glass"
+        || state
+            .cfg
+            .template_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n == "glass")
+            .unwrap_or(false);
+    let (hot_posts, random_posts, friend_links, stats) = if glass {
+        (
+            hot_posts(state, &site, now).await,
+            state.db.random_posts(5, now).await.unwrap_or_default(),
+            friend_links_ten(state, &site).await,
+            state.db.stats(now).await.unwrap_or(Stats {
+                posts: 0,
+                comments: 0,
+                first_created: 0,
+                last_activity: 0,
+            }),
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Stats {
+                posts: 0,
+                comments: 0,
+                first_created: 0,
+                last_activity: 0,
+            },
+        )
+    };
     let bag = ChromeBag {
         recent_posts,
         recent: state.db.recent_comments(5, now).await?,
         archives,
-        hot_posts: hot_posts(state, &site, now).await,
-        random_posts: state.db.random_posts(5, now).await.unwrap_or_default(),
-        friend_links: friend_links_ten(state, &site).await,
-        stats: state.db.stats(now).await.unwrap_or(Stats {
-            posts: 0,
-            comments: 0,
-            first_created: 0,
-            last_activity: 0,
-        }),
+        hot_posts,
+        random_posts,
+        friend_links,
+        stats,
     };
     let root = auth::site_root(
         &state.cfg.site_url,
@@ -1082,7 +1111,7 @@ async fn show_single(
             .comments_for(post.cid, &author, &mail, false)
             .await?
     };
-    let comment_page = comments::page_of(ctx.site, all, ctx.comment_page);
+    let comment_page = comments::page_of(ctx.site, all.clone(), ctx.comment_page);
     let comment_nav = comments::nav_html(ctx.site, post, &comment_page);
     let ping_html = comments::ping_list_html(&comment_page.pings);
     let attachment_html = if post.kind == "attachment" {
@@ -1119,8 +1148,13 @@ async fn show_single(
         ping_html: &ping_html,
         attachment_html: &attachment_html,
         stars: crate::stars::star_count(&ctx.state.db, &ctx.state.db.table("contents"), "cid", post.cid).await,
+        cross_total: if post.kind == "page" && post.slug == "cross" {
+            all.iter().filter(|c| c.author_id != 0).count()
+        } else {
+            0
+        },
         cross_json: if post.kind == "page" && post.slug == "cross" {
-            Some(crate::render::cross_stream_json(&ctx.state.db, &chrome, post, &comment_page.comments).await)
+            Some(crate::render::cross_stream_json(&ctx.state.db, &chrome, post, &all).await)
         } else {
             None
         },
@@ -1167,30 +1201,47 @@ async fn star_action(
     headers: &HeaderMap,
     cookies: &HashMap<String, String>,
 ) -> Option<Response> {
-    if *method != Method::GET && *method != Method::POST {
-        return None;
-    }
     let action = query.get("action").or_else(|| form.get("action"))?;
-    let (id_key, table, id_col, cookie_key) = match action.as_str() {
-        "star_post" => ("cid", "contents", "cid", "extend_post_stars"),
-        "star_talk" => ("coid", "comments", "coid", "extend_say_stars"),
+    let cookie_key = match action.as_str() {
+        "star_post" => "extend_post_stars",
+        "star_talk" => "extend_say_stars",
         _ => return None,
     };
+    if *method != Method::POST {
+        return Some(plain(StatusCode::METHOD_NOT_ALLOWED, "-1"));
+    }
+    // 自定义头只能由同源 JS 设置；普通跨站表单无法带上它。
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+        .unwrap_or(false);
+    if !xhr {
+        return Some(plain(StatusCode::FORBIDDEN, "-1"));
+    }
     let fail = || plain(StatusCode::OK, "-1");
-    let id: i64 = query
+    let id_key = if action == "star_post" { "cid" } else { "coid" };
+    let Some(id) = query
         .get(id_key)
         .or_else(|| form.get(id_key))
-        .and_then(|s| s.parse().ok())
-        .filter(|id| *id > 0)?;
-    crate::stars::ensure_stars_columns(&state.db).await;
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    else {
+        return Some(fail());
+    };
     let root = auth::site_root(&state.cfg.site_url, &links::site_base(&state.cfg.site_url, site));
     let name = crate::auth::cookie_name(&root, cookie_key);
     let seen = cookies.get(&name).map(String::as_str).unwrap_or("");
     if crate::stars::already_starred(seen, id) {
         return Some(plain(StatusCode::OK, "2"));
     }
-    let table_name = state.db.table(if table == "contents" { "contents" } else { "comments" });
-    if crate::stars::star_once(&state.db, &table_name, id_col, id).await.is_none() {
+    let now = chrono::Utc::now().timestamp();
+    let starred = if action == "star_post" {
+        crate::stars::star_post_once(&state.db, id, now).await
+    } else {
+        crate::stars::star_talk_once(&state.db, id, now).await
+    };
+    if starred.is_none() {
         return Some(fail());
     }
     let mut headers_out = HeaderMap::new();
@@ -1242,19 +1293,31 @@ async fn cross_edit_action(
     let Some(user) = user.filter(|u| u.pass("contributor")) else {
         return Ok(fail());
     };
-    let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let given = query.get("_").or_else(|| form.get("_")).map(String::as_str).unwrap_or("");
-    let token =
-        auth::security_token(site.get("secret"), Some((user.auth_code.as_str(), user.uid)), referer);
-    if given != token {
+    // 绑定同源请求头；普通跨站表单无法伪造自定义头。
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+        .unwrap_or(false);
+    if !xhr {
         return Ok(fail());
     }
+    let given = query.get("_").or_else(|| form.get("_")).map(String::as_str).unwrap_or("");
     let coid: i64 = query
         .get("coid")
         .or_else(|| form.get("coid"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if coid <= 0 {
+    let op = query.get("do").or_else(|| form.get("do")).map(String::as_str).unwrap_or("");
+    if coid <= 0 || !matches!(op, "edit" | "delete") {
+        return Ok(fail());
+    }
+    let token = auth::security_token(
+        site.get("secret"),
+        Some((user.auth_code.as_str(), user.uid)),
+        &format!("cross-edit:{coid}:{op}"),
+    );
+    if given != token {
         return Ok(fail());
     }
     let can = state
@@ -1265,7 +1328,6 @@ async fn cross_edit_action(
     if !can {
         return Ok(fail());
     }
-    let op = query.get("do").or_else(|| form.get("do")).map(String::as_str).unwrap_or("");
     let ok = match op {
         "delete" => state.db.delete_comment(coid).await.is_ok(),
         "edit" => {

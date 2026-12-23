@@ -1,5 +1,5 @@
-/* 前台胶水（自写）：暗色开关、目录、朗读、阅读模式、字号、点赞、PJAX、播放器、日历/雷达占位。
-   依赖均为公开 CDN（jQuery/pjax/highlight），加载失败时逐个降级，页面仍可用。 */
+/* 前台胶水（自写）：暗色开关、目录、朗读、阅读模式、字号、点赞、时光机编辑、日历/雷达占位。
+   依赖均为公开 CDN（highlight/feather/MathJax），加载失败时逐个降级，页面仍可用。 */
 (function () {
   'use strict';
   var TB = window.TB || {};
@@ -75,8 +75,6 @@
     };
     var cancelLink = document.getElementById('cancel-comment-reply-link');
     if (cancelLink) cancelLink.addEventListener('click', function (ev) { ev.preventDefault(); window.TypechoComment.cancelReply(); });
-    // PJAX 换页后重渲行内图标（评论区心形等）。
-    document.addEventListener('pjax:end', function () { try { if (window.feather) window.feather.replace(); } catch (e) {} });
 
     // 移动端导航 + 通用 toggle。
     document.querySelectorAll('[data-toggle-class]').forEach(function (btn) {
@@ -169,9 +167,17 @@
     if (dec) dec.addEventListener('click', function () { font(-1); });
     if (inc) inc.addEventListener('click', function () { font(1); });
 
+    // 站点可能部署在子目录：所有动作地址都以 BLOG_URL 为前缀。
+    var actionBase = String(TB.BLOG_URL || '').replace(/\/$/, '');
+    function starUrl(query) { return actionBase + '/?action=' + query; }
+    function xhrHeaders(extra) {
+      var h = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (extra) Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+      return h;
+    }
     // 点赞：POST /?action=star_post&cid=；回 1 成功、2 已赞、-1 失败。
     function star(url, ok) {
-      fetch(url, { method: 'POST', credentials: 'same-origin' }).then(function (r) { return r.text(); }).then(function (t) {
+      fetch(url, { method: 'POST', credentials: 'same-origin', headers: xhrHeaders() }).then(function (r) { return r.text(); }).then(function (t) {
         t = (t || '').trim();
         if (t === '1') ok();
         else if (t === '2') alert(TB.STAR_REPEAT || '已赞过');
@@ -181,7 +187,7 @@
     var like = document.getElementById('star_post');
     if (like) like.addEventListener('click', function () {
       var cid = like.getAttribute('data-cid');
-      star('/?action=star_post&cid=' + encodeURIComponent(cid), function () {
+      star(starUrl('star_post&cid=' + encodeURIComponent(cid)), function () {
         var label = document.getElementById('like_label');
         if (label) label.textContent = String(parseInt(label.textContent || '0', 10) + 1);
         alert(TB.STAR_SUCCESS || '成功');
@@ -200,19 +206,42 @@
       el.addEventListener('click', function (ev) {
         ev.preventDefault();
         var coid = el.getAttribute('data-coid');
-        star('/?action=star_talk&coid=' + encodeURIComponent(coid), function () {
+        star(starUrl('star_talk&coid=' + encodeURIComponent(coid)), function () {
           var n = el.querySelector('.star_count');
           if (n) n.textContent = String(parseInt(n.textContent || '0', 10) + 1);
         });
       });
     });
 
-    // PJAX（jquery-pjax 存在才接管，容器 #content）。
-    try {
-      if (window.jQuery && window.jQuery.pjax) {
-        window.jQuery(document).pjax('a[href^="/"]:not([target]):not([data-no-pjax])', '#content', { timeout: 8000 });
-      }
-    } catch (e) {}
+    // 时光机：编辑/删除说说（POST + X-Requested-With；token 在服务端按 coid+动作 绑定）。
+    function crossResult(r) { return r.json(); }
+    document.querySelectorAll('.cross-edit-link').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var next = window.prompt('编辑说说', el.getAttribute('data-text') || '');
+        if (next === null) return;
+        next = next.trim();
+        if (!next) { alert('内容不能为空'); return; }
+        var body = new URLSearchParams();
+        body.set('text', next);
+        fetch(el.getAttribute('data-url'), {
+          method: 'POST', credentials: 'same-origin',
+          headers: xhrHeaders({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }),
+          body: body.toString()
+        }).then(crossResult).then(function (j) {
+          if (j && j.code === 0) location.reload(); else alert('编辑失败');
+        }).catch(function () { alert('编辑失败'); });
+      });
+    });
+    document.querySelectorAll('.cross-delete-link').forEach(function (el) {
+      el.addEventListener('click', function () {
+        if (!window.confirm('确定删除这条说说？')) return;
+        fetch(el.getAttribute('data-url'), {
+          method: 'POST', credentials: 'same-origin', headers: xhrHeaders()
+        }).then(crossResult).then(function (j) {
+          if (j && j.code === 0) location.reload(); else alert('删除失败');
+        }).catch(function () { alert('删除失败'); });
+      });
+    });
 
     // 自适应字色：按面板背后有效亮度选深/浅字（相对亮度 + 对比度阈值）。
     // 背景为 fixed cover，取样按视口坐标；再与玻璃 tint 做 over 合成后算亮度。
@@ -341,7 +370,6 @@
       if (toggle) toggle.addEventListener('click', function () { schedule(); });
       window.addEventListener('resize', schedule);
       window.addEventListener('scroll', schedule, { passive: true });
-      document.addEventListener('pjax:end', schedule);
       boot();
     })();
 

@@ -189,7 +189,7 @@
                                 <ul class="list-group no-bg no-borders pull-in m-b-none">
                                     {% for p in hot_posts %}
                                     <li class="list-group-item">
-                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb | safe }}" alt="" loading="lazy"></a>{% endif %}
+                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb }}" alt="" loading="lazy"></a>{% endif %}
                                         <a href="{{ p.url | safe }}">{{ p.title }}</a>
                                         <small class="text-muted"><span class="meta-views"><span class="sr-only">浏览次数:</span><span class="meta-value">{{ p.views }}</span></span></small>
                                     </li>
@@ -212,7 +212,7 @@
                                 <ul class="list-group no-bg no-borders pull-in m-b-none">
                                     {% for p in random_posts %}
                                     <li class="list-group-item">
-                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb | safe }}" alt="" loading="lazy"></a>{% endif %}
+                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb }}" alt="" loading="lazy"></a>{% endif %}
                                         <a href="{{ p.url | safe }}">{{ p.title }}</a>
                                     </li>
                                     {% endfor %}
@@ -253,7 +253,7 @@
 <script>
 window.TB = {
     BLOG_URL: {{ base_json | safe }},
-    IS_PJAX: '1',
+    IS_PJAX: '0',
     THEME_DARK_MODE: 'light',
     CALENDAR: {{ calendar_json | safe }},
     CATS: {{ cats_json | safe }},
@@ -263,8 +263,6 @@ window.TB = {
     STAR_ERROR_NETWORK: '点赞请求失败'
 };
 </script>
-<script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/jquery-pjax@2.0.1/jquery.pjax.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/lib/common.min.js"></script>
 {% if has_math | default(false) %}
 <script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.min.js"></script>
