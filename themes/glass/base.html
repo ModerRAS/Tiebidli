@@ -1,0 +1,275 @@
+<!DOCTYPE HTML>
+<html lang="{{ nav_labels.lang }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="renderer" content="webkit">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+    <title>{{ page_title }}</title>
+    {% if description %}<meta name="description" content="{{ description }}">{% endif %}
+    {% if keywords %}<meta name="keywords" content="{{ keywords }}">{% endif %}
+    <meta name="generator" content="Typecho 1.2.1">
+    <link rel="alternate" type="application/rss+xml" title="{{ site_title }}" href="{{ feed_abs | safe }}">
+    <link rel="alternate" type="application/atom+xml" title="{{ site_title }}" href="{{ atom_abs | safe }}">
+    {{ plugin_header | safe }}
+    {% if theme_ready %}
+    <link rel="stylesheet" href="{{ static | safe }}/css/style.css">
+    {% endif %}
+</head>
+<body id="body" class="app app-header-fixed app-aside-fix container">
+<!-- 液态玻璃折射滤镜（自写 SVG，无外部资源）：面板 ::before 层引用，正文不受影响 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+        <filter id="lg-refract" x="-20%" y="-20%" width="140%" height="140%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.006 0.009" numOctaves="2" seed="9" result="n" />
+            <feGaussianBlur in="n" stdDeviation="1.4" result="s" />
+            <feDisplacementMap in="SourceGraphic" in2="s" scale="64" xChannelSelector="R" yChannelSelector="G" />
+        </filter>
+        <filter id="lg-refract-sm" x="-20%" y="-20%" width="140%" height="140%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.016" numOctaves="2" seed="4" result="n" />
+            <feGaussianBlur in="n" stdDeviation="1.2" result="s" />
+            <feDisplacementMap in="SourceGraphic" in2="s" scale="18" xChannelSelector="R" yChannelSelector="G" />
+        </filter>
+    </defs>
+</svg>
+<div class="app app-aside-fix container alllayout" id="app">
+    <header id="header" class="app-header navbar box-shadow-bottom-lg fix-padding" role="menu">
+        <div id="header_left" class="text-ellipsis navbar-header bg-dark">
+            <button class="pull-left visible-xs" data-toggle-class="show" data-target="#aside" aria-label="菜单">
+                <span class="menu-icons">☰</span>
+            </button>
+            <button class="pull-right visible-xs" data-toggle-class="show" data-target=".navbar-collapse" aria-label="搜索">
+                <span class="menu-icons">⌕</span>
+            </button>
+            {% if logo_url %}
+            <a class="navbar-brand" href="/"><img id="navbar-brand-day" src="{{ logo_url }}" alt="{{ site_title }}"></a>
+            {% else %}
+            <a class="navbar-brand" href="/">{{ site_title }}</a>
+            {% endif %}
+            <span class="header-quick">
+                <a href="#" id="search_trigger" role="button" aria-label="搜索">⌕</a>
+                <a href="#" id="dark_mode_toggle" role="button" aria-label="明暗切换">暗色</a>
+            </span>
+        </div>
+        <div id="header_right" class="collapse pos-rlt navbar-collapse bg-dark">
+            <form id="searchform1" class="searchform navbar-form navbar-form-sm navbar-left shift" method="post" action="{{ base | safe }}/" role="search">
+                <div class="form-group">
+                    <div class="input-group rounded bg-white-pure box-shadow-wrap-lg">
+                        <input autocomplete="off" id="search_input" type="search" name="s" class="transparent rounded form-control input-sm no-borders padder" required placeholder="搜索（Ctrl + K）">
+                        <button id="search_submit" type="submit" aria-label="搜索">搜</button>
+                    </div>
+                </div>
+            </form>
+            <ul class="nav navbar-nav navbar-right">
+                <li id="user_panel">
+                    {% if viewer_name %}
+                    <a href="/admin/index.php">{{ viewer_name }}</a>
+                    {% else %}
+                    <a href="/admin/login.php">登录</a>
+                    {% endif %}
+                </li>
+            </ul>
+        </div>
+    </header>
+    <div id="search_modal" class="modal fade hide" tabindex="-1" role="dialog" aria-label="搜索">
+        <div class="modal-dialog modal-lg" role="document">
+            <div class="modal-content box-shadow-wrap-lg">
+                <div class="modal-header">
+                    <form method="post" action="{{ base | safe }}/" role="search">
+                        <div class="input-group">
+                            <input autocomplete="off" id="search_input" type="search" name="s" placeholder="搜索（Ctrl + K）" required>
+                            <button id="search_submit" type="submit">搜索</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    <aside id="aside" class="app-aside hidden-xs bg-light" role="complementary">
+        <div class="aside-wrap">
+            <div class="navi-wrap scroll-y scroll-hide">
+                <div class="clearfix hidden-xs text-center" id="aside-user">
+                    <div class="dropdown wrapper vertical-wrapper">
+                        <a href="/">
+                            {% if logo_url %}
+                            <span class="thumb-lg avatar"><img src="{{ logo_url }}" alt="{{ owner_name }}"></span>
+                            {% endif %}
+                            <span class="aside-user-name">{{ owner_name }}</span>
+                        </a>
+                        {% if site_description %}<p class="aside-user-desc text-muted">{{ site_description }}</p>{% endif %}
+                    </div>
+                </div>
+                <nav class="navi clearfix" role="navigation">
+                    <ul class="nav">
+                        {% if not hide_home %}
+                        <li>
+                            <a href="/" class="auto">
+                                <span class="nav-icon"><i data-feather="home"></i></span>
+                                <span>{{ nav_labels.home }}</span>
+                            </a>
+                        </li>
+                        {% endif %}
+                        {% for a in aside_items %}
+                        <li>
+                            <a href="{{ a.href }}" target="{{ a.target }}" class="auto">
+                                {% if a.icon %}<span class="nav-icon"><i data-feather="{{ a.icon }}"></i></span>{% endif %}
+                                <span>{{ a.name }}</span>
+                            </a>
+                        </li>
+                        {% endfor %}
+                        <li class="line dk"></li>
+                        <li class="padder" aria-hidden="true"></li>
+                        <li class="active">
+                            <a class="auto" href="#" data-nav-toggle>
+                                <span class="pull-right text-muted" aria-hidden="true"><span class="chevron"></span></span>
+                                <span class="nav-icon"><i data-feather="grid"></i></span>
+                                <span>{{ nav_labels.categories }}</span>
+                            </a>
+                            <ul class="nav nav-sub dk">
+                                {% for c in categories %}
+                                <li><a href="{{ c.url | safe }}"><b class="badge pull-right">{{ c.count }}</b>{{ c.name }}</a></li>
+                                {% endfor %}
+                            </ul>
+                        </li>
+                        <li>
+                            <a class="auto" href="#" data-nav-toggle>
+                                <span class="pull-right text-muted" aria-hidden="true"><span class="chevron"></span></span>
+                                <span class="nav-icon"><i data-feather="file"></i></span>
+                                <span>{{ nav_labels.pages }}</span>
+                            </a>
+                            <ul class="nav nav-sub dk">
+                                {% for p in pages %}
+                                <li><a href="{{ p.url | safe }}"><span>{{ p.title }}</span></a></li>
+                                {% endfor %}
+                            </ul>
+                        </li>
+                        <li>
+                            <a class="auto" href="#" data-nav-toggle>
+                                <span class="pull-right text-muted" aria-hidden="true"><span class="chevron"></span></span>
+                                <span class="nav-icon"><i data-feather="user"></i></span>
+                                <span>{{ nav_labels.links }}</span>
+                            </a>
+                            <ul class="nav nav-sub dk">
+                                <!--使用links插件，输出全站友链-->
+                                {% for l in friend_links %}
+                                <li data-original-title="{{ l.description }}" data-toggle="tooltip" data-placement="top"><a rel="noopener" target="_blank" href="{{ l.url | safe }}"><span>{{ l.name }}</span></a></li>
+                                {% endfor %}
+                            </ul>
+                        </li>
+                    </ul>
+                    <div class="tab-content new-nav-tab-content">
+                        <div id="post-calendar" class="top-echart hide"></div>
+                        <div id="category-radar" class="top-echart hide"></div>
+                    </div>
+                </nav>
+            </div>
+        </div>
+        <div id="left_footer" class="aside-footer">
+            <a href="{{ comments_feed_url | safe }}" target="_blank" aria-label="评论 RSS" title="评论 RSS"><span class="left-bottom-icons"><i data-feather="message-square"></i></span></a>
+            <a href="{{ feed_url | safe }}" target="_blank" aria-label="文章 RSS" title="文章 RSS"><span class="left-bottom-icons"><i data-feather="rss"></i></span></a>
+            <a href="/admin/" target="_blank" aria-label="管理" title="管理"><span class="left-bottom-icons"><i data-feather="settings"></i></span></a>
+        </div>
+    </aside>
+    <div class="app-content content">
+        <div class="loading hide" id="loading">加载中……</div>
+        <div class="hbox hbox-auto-xs hbox-auto-sm">
+            <main id="content" class="app-content-body animated fadeIn" role="main">
+                {% block main %}{% endblock %}
+            </main>
+            <aside id="rightAside" class="asideBar" role="complementary">
+                <div id="sidebar">
+                    <section id="right_first_section" class="widget widget_tabs clear">
+                        <ul class="nav nav-tabs nav-justified box-shadow-wrap-normal tablist new-nav-tab" role="tablist">
+                            <li class="active" role="presentation"><a data-target="#widget-tabs-4-hots" role="tab" title="热门文章">♥</a></li>
+                            <li role="presentation"><a data-target="#widget-tabs-4-comments" role="tab" title="最新评论">✉</a></li>
+                            <li role="presentation"><a data-target="#widget-tabs-4-random" role="tab" title="随机文章">⚄</a></li>
+                        </ul>
+                        <div class="tab-content new-nav-tab-content">
+                            <div id="widget-tabs-4-hots" class="tab-pane fade in wrapper-md active" role="tabpanel">
+                                <h5 class="widget-title">热门文章</h5>
+                                <ul class="list-group no-bg no-borders pull-in m-b-none">
+                                    {% for p in hot_posts %}
+                                    <li class="list-group-item">
+                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb }}" alt="" loading="lazy"></a>{% endif %}
+                                        <a href="{{ p.url | safe }}">{{ p.title }}</a>
+                                        <small class="text-muted"><span class="meta-views"><span class="sr-only">浏览次数:</span><span class="meta-value">{{ p.views }}</span></span></small>
+                                    </li>
+                                    {% endfor %}
+                                </ul>
+                            </div>
+                            <div id="widget-tabs-4-comments" class="tab-pane fade wrapper-md" role="tabpanel">
+                                <h5 class="widget-title">最新评论</h5>
+                                <ul class="list-group no-bg no-borders pull-in m-b-none">
+                                    {% for c in recent_comments %}
+                                    <li class="list-group-item">
+                                        <span>{{ c.author }}</span>
+                                        <a href="{{ c.url | safe }}">{{ c.excerpt }}</a>
+                                    </li>
+                                    {% endfor %}
+                                </ul>
+                            </div>
+                            <div id="widget-tabs-4-random" class="tab-pane fade wrapper-md" role="tabpanel">
+                                <h5 class="widget-title">随机文章</h5>
+                                <ul class="list-group no-bg no-borders pull-in m-b-none">
+                                    {% for p in random_posts %}
+                                    <li class="list-group-item">
+                                        {% if p.thumb %}<a href="{{ p.url | safe }}" class="thumb-sm"><img src="{{ p.thumb }}" alt="" loading="lazy"></a>{% endif %}
+                                        <a href="{{ p.url | safe }}">{{ p.title }}</a>
+                                    </li>
+                                    {% endfor %}
+                                </ul>
+                            </div>
+                        </div>
+                    </section>
+                    <section id="blog_info" class="widget widget_categories wrapper-md padder-v-none clear">
+                        <h5 class="widget-title m-t-none">Blog Info</h5>
+                        <ul class="list-group box-shadow-wrap-normal">
+                            <li class="list-group-item text-second"><span>Posts Num</span><span class="badge pull-right">{{ site_stats.posts }}</span></li>
+                            <li class="list-group-item text-second"><span>Comments Num</span><span class="badge pull-right">{{ site_stats.comments }}</span></li>
+                            <li class="list-group-item text-second"><span>Operating Days</span><span class="badge pull-right">{{ site_stats.days_label }}</span></li>
+                            <li class="list-group-item text-second"><span>Last activity</span><span class="badge pull-right">{{ site_stats.last_activity_label }}</span></li>
+                        </ul>
+                    </section>
+                    <section id="tag_cloud" class="widget widget_tag_cloud wrapper-md padder-v-none clear">
+                        <h5 class="widget-title m-t-none">Tag cloud</h5>
+                        <div class="tags l-h-2x panel wrapper-sm padder-v-ssm">
+                            {% for t in all_tags %}
+                            <a href="{{ t.url | safe }}" class="label badge">{{ t.name }}</a>
+                            {% endfor %}
+                        </div>
+                    </section>
+                </div>
+            </aside>
+        </div>
+    </div>
+    <footer id="footer" class="app-footer" role="footer">
+        <div class="padder-sm bg-white footer_wrapper box-shadow-wrap-normal b-normal">
+            <div class="pull-right hidden-xs text-ellipsis"></div>
+            <span>&copy; {{ year }} <a href="/">{{ site_title }}</a>.</span>
+            <span>由 <a href="https://typecho.org" target="_blank">Typecho</a> 强力驱动.</span>
+        </div>
+        {{ plugin_footer | safe }}
+    </footer>
+</div>
+<script>
+window.TB = {
+    BLOG_URL: {{ base_json | safe }},
+    IS_PJAX: '0',
+    THEME_DARK_MODE: 'light',
+    CALENDAR: {{ calendar_json | safe }},
+    CATS: {{ cats_json | safe }},
+    POST_MATHJAX: {% if has_math | default(false) %}1{% else %}0{% endif %},
+    STAR_SUCCESS: '点赞成功',
+    STAR_REPEAT: '你已经赞过了',
+    STAR_ERROR_NETWORK: '点赞请求失败'
+};
+</script>
+<script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/lib/common.min.js"></script>
+{% if has_math | default(false) %}
+<script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.min.js"></script>
+{% endif %}
+<script src="https://cdn.jsdelivr.net/npm/feather-icons@4/dist/feather.min.js"></script>
+{% if theme_ready %}
+<script src="{{ static | safe }}/js/site.js"></script>
+{% endif %}
+</body>
+</html>

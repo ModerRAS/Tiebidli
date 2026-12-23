@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="blog-post" id="post-panel">
+    <article class="single-post panel box-shadow-wrap-normal" itemscope itemtype="http://schema.org/BlogPosting">
+        <header class="post-header">
+            <h1 class="m-t-none text-title" itemprop="name headline"><a itemprop="url" href="{{ permalink | safe }}">{{ heading }}</a></h1>
+            {% if not is_page %}
+            <div class="text-muted post-item-foot">
+                <span>作者: <a itemprop="name" href="{{ author_url | safe }}" rel="author">{{ author }}</a></span>
+                <span>时间: <time datetime="{{ datetime }}" itemprop="datePublished">{{ date }}</time></span>
+                <span>分类: {{ categories | safe }}</span>
+                <span class="meta-views"><span class="sr-only">浏览次数:</span><span class="meta-value">{{ views }}</span></span>
+            </div>
+            {% endif %}
+        </header>
+        <div class="entry-content l-h-2x" id="post-content" itemprop="articleBody">
+            {% if locked %}
+            <form class="protected" method="post" action="{{ permalink | safe }}">
+                <p>请输入密码访问</p>
+                {% if password_error %}<p>{{ password_error }}</p>{% endif %}
+                <p><input type="password" name="protectPassword"><input type="hidden" name="protectCID" value="{{ cid }}"></p>
+                <p><button type="submit">提交</button></p>
+            </form>
+            {% else %}
+            {{ html | safe }}
+            {% endif %}
+        </div>
+        {% if not is_page and tags %}
+        <p itemprop="keywords" class="post-tags">标签: {{ tags | safe }}</p>
+        {% endif %}
+        {% if not is_page and not locked %}
+        <div class="support-author">
+            <button id="star_post" data-cid="{{ cid }}" class="like_button btn btn-pay btn-rounded">
+                <span>Like&nbsp;<span id="like_label" class="like_label">{{ stars }}</span></span>
+            </button>
+        </div>
+        <div class="post-actions">
+            <button id="post_speech" type="button">朗读</button>
+            <button id="read_mode_toggle" type="button">阅读模式</button>
+            <button id="font_size_dec" type="button">A-</button>
+            <button id="font_size_inc" type="button">A+</button>
+        </div>
+        {% endif %}
+        <nav class="post-neighbors">
+            {% if newer_url %}<a rel="prev" href="{{ newer_url | safe }}">← {{ newer_title }}</a>{% endif %}
+            {% if older_url %}<a rel="next" href="{{ older_url | safe }}">{{ older_title }} →</a>{% endif %}
+        </nav>
+    </article>
+    {% if nav_slug == "cross" %}
+    <div class="say-head panel">
+        <div class="say-count"><span class="h3">{{ cross_total }}</span><small>说说</small></div>
+    </div>
+    {% if viewer_name %}
+    <!-- 只有登陆者才有权利发表说说 -->
+    <div id="{{ respond_id }}" class="respond comment-respond panel say-compose">
+        <form id="say_form" method="post" action="{{ comment_url | safe }}" role="form">
+            <textarea name="text" rows="3" maxlength="65525" required placeholder="分享新鲜事……"></textarea>
+            <div class="say-tools">
+                <label class="secret-toggle"><input type="checkbox" id="secret_comment_checkbox"> 私密</label>
+                <button type="submit"><span>发表新鲜事</span></button>
+            </div>
+        </form>
+    </div>
+    {% endif %}
+    <div id="cross_stream" class="streamline b-l">
+        {% for c in cross_comments %}
+        <div id="comment-{{ c.coid }}" class="comment-body">
+            {% if c.avatar_url %}
+            <a class="pull-left thumb-sm avatar m-l-n-md"><img class="img-40px photo img-square" src="{{ c.avatar_url | safe }}" alt="{{ c.author }}" width="40" height="40" loading="lazy"></a>
+            {% endif %}
+            <div class="time-machine m-l-lg panel">
+                <div class="panel-heading pos-rlt">
+                    <span class="arrow left"></span>
+                    {% if c.author_url %}
+                    <a href="{{ c.author_url }}" target="_blank" rel="external nofollow">{{ c.author }}</a>
+                    {% else %}
+                    <span class="comment-author">{{ c.author }}</span>
+                    {% endif %}
+                    <span class="pull-right"><a href="#comment-{{ c.coid }}"><time datetime="{{ c.iso }}">{{ c.date }}</time></a></span>
+                </div>
+                <div class="panel-body comment-content-true" id="comment-{{ c.coid }}-body" data-id="comment-{{ c.coid }}">
+                    {{ c.html | safe }}
+                </div>
+                <div class="panel-footer" id="comment-{{ c.coid }}-footer" data-id="comment-{{ c.coid }}">
+                    <div class="say_footer">
+                        <a data-coid="{{ c.coid }}" class="star_talk"><i data-feather="heart"></i>&nbsp;<span class="star_count">{{ c.stars }}</span></a>
+                        {% if c.agent %}
+                        <span class="ua-line"><i data-feather="disc"></i>发自 {{ c.agent }}</span>
+                        {% endif %}
+                        {% if c.edit_url %}
+                        <button type="button" class="btn btn-xs cross-edit-link" data-coid="{{ c.coid }}" data-url="{{ c.edit_url }}" data-text="{{ c.text }}">编辑</button>
+                        <button type="button" class="btn btn-xs cross-delete-link" data-coid="{{ c.coid }}" data-url="{{ c.delete_url }}">删除</button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+        </div>
+        {% else %}
+        <div class="comment-body say-empty">
+            <div class="time-machine panel"><div class="panel-body comment-content-true"><p>欢迎来到时光机，在这里记录日常和心情。发布第一条说说后，这里会显示最新动态。</p></div></div>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% if not locked %}
+    <div id="comments">
+        {% if nav_slug != "cross" %}
+        {% if comment_count > 0 %}
+        <h4 class="comments-title">已有 {{ comment_total }} 条评论</h4>
+        <div id="post-comment-list"><ol class="comment-list">{{ comment_html | safe }}</ol></div>
+        {{ comment_nav | safe }}
+        {% endif %}
+        {% if ping_html %}<h4>引用</h4><ol class="comment-list ping-list">{{ ping_html | safe }}</ol>{% endif %}
+        {% endif %}
+        {% if nav_slug != "cross" and allow_comment %}
+        <div id="{{ respond_id }}" class="respond comment-respond panel">
+            <h3 id="response">添加新评论 <a id="cancel-comment-reply-link" href="#" style="display:none">取消回复</a></h3>
+            {% if comment_error %}<p>{{ comment_error }}</p>{% endif %}
+            <form method="post" action="{{ comment_url | safe }}" id="comment-form" role="form">
+                <input type="hidden" name="parent" id="comment-parent" value="{{ reply_to }}">
+                {% if viewer_name %}
+                <p>登录身份: <a href="{{ admin_url | safe }}">{{ viewer_name }}</a>. <a href="{{ logout_url | safe }}">退出 &raquo;</a></p>
+                {% else %}
+                <p><label>称呼<input type="text" name="author" value="{{ remember_author }}" required></label></p>
+                <p><label>Email<input type="email" name="mail" value="{{ remember_mail }}"{% if require_mail %} required{% endif %}></label></p>
+                <p><label>网站<input type="url" name="url" value="{{ remember_url }}" placeholder="http://"></label></p>
+                {% endif %}
+                <p><label>内容<textarea rows="8" name="text" required>{{ remember_text }}</textarea></label></p>
+                <p><button type="submit">提交评论</button></p>
+            </form>
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
+    <div class="tag_toc_body hide"><div id="tocTree" class="tocTree"></div></div>
+</div>
+{% endblock %}

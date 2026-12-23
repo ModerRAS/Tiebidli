@@ -21,7 +21,10 @@ async fn boot() -> (axum::Router, Db, std::path::PathBuf) {
             .as_nanos()
     ));
     let _ = std::fs::remove_file(&path);
-    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        path.display().to_string().replace(std::path::MAIN_SEPARATOR, "/")
+    );
     let mut cfg = Config::for_test(&url);
     let uploads = path.with_extension("uploads");
     std::fs::create_dir_all(&uploads).expect("uploads");
@@ -48,6 +51,7 @@ async fn boot() -> (axum::Router, Db, std::path::PathBuf) {
             .await
             .unwrap_or_else(|e| panic!("schema: {e}\n{stmt}"));
     }
+    let _ = tiebidli::stars::ensure_stars_columns(&db).await;
     seed(&db).await;
     let app = build_router(Arc::new(AppState::new(db.clone(), cfg)));
     (app, db, uploads)

@@ -13,6 +13,12 @@ pub struct Chrome<'a> {
     pub recent_posts: &'a [Post],
     pub archives: &'a [(i32, u32, i64)],
     pub recent: &'a [(Comment, Post)],
+    pub hot_posts: &'a [Post],
+    pub random_posts: &'a [Post],
+    pub friend_links: &'a [crate::friend_links::FriendLink],
+    pub accept_language: Option<&'a str>,
+    pub stats: &'a crate::repo::Stats,
+    pub viewer_is_editor: bool,
     pub now: i64,
     pub cookies: HashMap<String, String>,
     pub viewer_name: Option<&'a str>,
@@ -135,6 +141,76 @@ pub struct SingleView<'a> {
     pub comment_nav: &'a str,
     pub ping_html: &'a str,
     pub attachment_html: &'a str,
+    pub stars: i64,
+    pub cross_total: usize,
+    pub cross_json: Option<Value>,
+}
+
+/// 时光机页评论流（`nav_slug == "cross"` 时模板用它代替默认评论树）。
+/// 对齐主题源码：只收录登录用户（`author_id != 0`，过滤游客）；每条含点赞数；
+/// 作者本人或编辑可得 `edit_url`（`_`-token 绑定本页 URL）。
+/// `[secret]…[/secret]` 私密说说：登录可见原文，未登录只看占位。
+pub async fn cross_stream_json(
+    db: &crate::db::Db,
+    chrome: &Chrome<'_>,
+    post: &Post,
+    comments: &[Comment],
+) -> Value {
+    let stars = crate::stars::comment_stars(db, post.cid).await;
+    let markdown = chrome.site.flag("commentsMarkdown", false);
+    let mut stream: Vec<&Comment> = comments.iter().filter(|c| c.author_id != 0).collect();
+    // 最新在上：按 created/coid 降序（comments_for 是 ASC，展示侧反转）。
+    stream.sort_by(|a, b| (b.created, b.coid).cmp(&(a.created, a.coid)));
+    let items: Vec<Value> = stream
+        .iter()
+        .map(|c| {
+            let can_edit = chrome.viewer_uid != 0
+                && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor);
+            let can_see_secret = can_edit;
+            let (edit_url, delete_url) = if can_edit {
+                let edit_token = crate::auth::security_token(
+                    chrome.site.get("secret"),
+                    Some((chrome.viewer_auth, chrome.viewer_uid)),
+                    &format!("cross-edit:{}:edit", c.coid),
+                );
+                let delete_token = crate::auth::security_token(
+                    chrome.site.get("secret"),
+                    Some((chrome.viewer_auth, chrome.viewer_uid)),
+                    &format!("cross-edit:{}:delete", c.coid),
+                );
+                (
+                    links::action_url(
+                        chrome.site,
+                        &format!("/action/cross-edit?do=edit&coid={}&_={edit_token}", c.coid),
+                        false,
+                    ),
+                    links::action_url(
+                        chrome.site,
+                        &format!("/action/cross-edit?do=delete&coid={}&_={delete_token}", c.coid),
+                        false,
+                    ),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            json!({
+                "coid": c.coid,
+                "author": c.author,
+                "author_url": c.url,
+                "avatar_url": comment_avatar_url(chrome, c),
+                "agent": short_agent(&c.agent),
+                "date": text::format_php_date(chrome.site.get_or("commentDateFormat", "Y-m-d H:i"), c.created, chrome.site.timezone()),
+                "iso": text::iso8601(c.created, chrome.site.timezone()),
+                "html": cross_body_html(&c.text, markdown, can_see_secret),
+                "stars": stars.get(&c.coid).copied().unwrap_or(0),
+                // 原文只给可编辑者回填表单；匿名/其他读者不能拿到 [secret] 原文。
+                "text": if can_edit { Value::String(c.text.clone()) } else { Value::Null },
+                "edit_url": edit_url,
+                "delete_url": delete_url,
+            })
+        })
+        .collect();
+    json!(items)
 }
 
 pub fn render_single(
@@ -187,7 +263,7 @@ pub fn render_single(
     ctx["thumb"] = json!(if view.locked {
         Value::Null
     } else {
-        json!(text::first_image(&post.text, post.field_str("thumb")))
+        json!(safe_thumb(text::first_image(&post.text, post.field_str("thumb"))))
     });
     ctx["locked"] = json!(view.locked);
     ctx["password_error"] = json!(view.password_error);
@@ -198,6 +274,17 @@ pub fn render_single(
     ctx["tags"] = json!(tag_links(site, post));
     ctx["comment_total"] = json!(post.comments_num);
     ctx["views"] = json!(post.views.max(0));
+    ctx["stars"] = json!(view.stars.max(0));
+    ctx["cross_comments"] = view.cross_json.clone().unwrap_or(Value::Null);
+    ctx["cross_total"] = json!(view.cross_total);
+    let html_body = if view.locked {
+        String::new()
+    } else if post.kind == "attachment" {
+        view.attachment_html.to_string()
+    } else {
+        crate::plugins::filter_content(site, &text::render_post_html(&post.text))
+    };
+    ctx["has_math"] = json!(html_body.contains("$$") || html_body.contains("\\(") || html_body.contains("\\["));
     ctx["respond_id"] = json!(format!(
         "respond-{}-{}",
         if post.kind == "page" { "page" } else { "post" },
@@ -206,13 +293,7 @@ pub fn render_single(
     if post.kind == "page" {
         ctx["nav_slug"] = json!(post.slug);
     }
-    ctx["html"] = json!(if view.locked {
-        String::new()
-    } else if post.kind == "attachment" {
-        view.attachment_html.to_string()
-    } else {
-        crate::plugins::filter_content(site, &text::render_post_html(&post.text))
-    });
+    ctx["html"] = json!(html_body);
     ctx["newer_url"] = json!(view.newer.map(|p| links::content_path(site, p)));
     ctx["newer_title"] = json!(view.newer.map(|p| p.title.clone()));
     ctx["older_url"] = json!(view.older.map(|p| links::content_path(site, p)));
@@ -253,6 +334,36 @@ fn theme_asset_prefix(chrome: &Chrome<'_>) -> String {
     }
 }
 
+/// 缩略图只允许安全的展示地址；属性/CSS 上下文不再接受引号、括号、反斜杠或控制字符。
+fn safe_thumb(raw: Option<String>) -> Option<String> {
+    let value = raw?.trim().to_string();
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\u{27}' | '<' | '>' | '\x60' | '\\' | '(' | ')'))
+    {
+        return None;
+    }
+    if let Some(idx) = value.find(':') {
+        let scheme = value[..idx].to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// 放进 <script> 的 JSON：转义 </script> 等 HTML 解析敏感序列。
+fn script_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "null".into())
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn post_card(chrome: &Chrome<'_>, post: &Post) -> Value {
     let site = chrome.site;
     let locked = post.has_password() && !cookie_unlocks(chrome, post);
@@ -271,7 +382,7 @@ fn post_card(chrome: &Chrome<'_>, post: &Post) -> Value {
     let thumb = if locked {
         None
     } else {
-        text::first_image(&post.text, post.field_str("thumb"))
+        safe_thumb(text::first_image(&post.text, post.field_str("thumb")))
     };
     let url = links::content_path(site, post);
     let content = if locked {
@@ -288,6 +399,7 @@ fn post_card(chrome: &Chrome<'_>, post: &Post) -> Value {
         "content": content,
         "categories": meta_links(site, &post.categories),
         "thumb": thumb,
+        "views": post.views.max(0),
         "author": post.display_author(),
         "author_url": links::author_path(site, post.author_id),
         "date": text::format_php_date(site.get_or("postDateFormat", "Y-m-d"), post.created, site.timezone()),
@@ -428,16 +540,18 @@ fn push_comment(
             html_escape(&c.author)
         )
     };
-    let avatar = if chrome.site.flag("commentsAvatar", true) && !c.mail.is_empty() {
-        let hash = gravatar_hash(&c.mail);
-        let prefix = chrome.cfg.gravatar_prefix.trim_end_matches('/');
-        let rating = chrome.site.get_or("commentsAvatarRating", "G");
-        format!(
-            "<img class=\"avatar\" alt=\"{}\" src=\"{prefix}/{hash}?s=32&amp;r={rating}&amp;d=mm\" width=\"32\" height=\"32\">",
-            html_escape(&c.author)
-        )
-    } else {
-        String::new()
+    let avatar = {
+        let url = comment_avatar_url(chrome, c);
+        if url.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<a class=\"pull-left thumb-sm comment-avatar\" rel=\"nofollow\">\
+                 <img class=\"img-40px photo\" alt=\"{}\" src=\"{}\" width=\"40\" height=\"40\" loading=\"lazy\"></a>",
+                html_escape(&c.author),
+                html_escape(&url),
+            )
+        }
     };
     let when = text::format_php_date(
         chrome.site.get_or("commentDateFormat", "Y-m-d H:i"),
@@ -465,14 +579,25 @@ fn push_comment(
     };
     html.push_str(&format!(
         "<li itemscope itemtype=\"http://schema.org/UserComments\" id=\"comment-{id}\" class=\"{class}\">\
-         <div class=\"comment-author\" itemprop=\"creator\" itemscope itemtype=\"http://schema.org/Person\">\
-         <span itemprop=\"image\">{avatar}</span><cite class=\"fn\" itemprop=\"name\">{cite}</cite></div>\
-         <div class=\"comment-meta\"><a href=\"{permalink}#comment-{id}\"><time itemprop=\"commentTime\" datetime=\"{iso}\">{when}</time></a></div>\
-         <div class=\"comment-content\" itemprop=\"commentText\">{body}</div>{reply}",
+         <div id=\"div-comment-{id}\" class=\"comment-body\">{avatar}\
+         <div class=\"m-b m-l-xxl\">\
+         <div class=\"comment-meta\"><span class=\"comment-author vcard\"><b class=\"fn\">{cite}</b>\
+         <a data-coid=\"{id}\" class=\"post-comment-star text-muted star_talk\"><i data-feather=\"heart\"></i>&nbsp;<span class=\"star_count\"></span></a></span>\
+         <div class=\"comment-metadata\"><a href=\"{permalink}#comment-{id}\">\
+         <time class=\"format_time\" datetime=\"{iso}\">{when}</time></a></div></div>\
+         <div class=\"comment-content\"><div class=\"comment-content-true\" itemprop=\"commentText\">{body}</div></div>\
+         {reply}</div></div>",
         id = c.coid,
         iso = html_escape(&text::iso8601(c.created, chrome.site.timezone())),
         when = html_escape(&when),
-        body = text::render_comment_html(&c.text, markdown),
+        body = if c.text.contains("[secret]")
+            && !(chrome.viewer_uid != 0
+                && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor))
+        {
+            "<p>此条为私密说说，仅发布者可见</p>".to_string()
+        } else {
+            text::render_comment_html(&c.text.replace("[secret]", "").replace("[/secret]", ""), markdown)
+        },
     ));
     if let Some(list) = children.get(&c.coid) {
         html.push_str("<div class=\"comment-children\" itemprop=\"discusses\"><ol class=\"comment-list\">");
@@ -482,6 +607,52 @@ fn push_comment(
         html.push_str("</ol></div>");
     }
     html.push_str("</li>");
+}
+
+/// UA 简写（说说 footer「发自」用；无则空，模板省略）。
+fn short_agent(agent: &str) -> String {
+    let a = agent.trim();
+    if a.is_empty() {
+        return String::new();
+    }
+    text::truncate_chars(&a.replace(['\r', '\n', '\t'], " "), 24)
+}
+
+/// 说说正文：`[secret]…[/secret]` 仅作者本人/编辑可见；对其他读者整条按私密占位（fail-closed）。
+fn cross_body_html(raw: &str, markdown: bool, can_see_secret: bool) -> String {
+    let (start, end) = ("[secret]", "[/secret]");
+    if raw.contains(start) {
+        if !can_see_secret {
+            return "<p>此条为私密说说，仅发布者可见</p>".to_string();
+        }
+        // 有权限的读者看到完整正文：去掉标记，保留前后文和多段私密内容。
+        let cleaned = raw.replace(start, "").replace(end, "");
+        return text::render_comment_html(&cleaned, markdown);
+    }
+    text::render_comment_html(raw, markdown)
+}
+
+/// 公开侧栏摘要：含私密标记的评论对非作者/非编辑只显示占位。
+fn public_comment_excerpt(chrome: &Chrome<'_>, c: &Comment) -> String {
+    if c.text.contains("[secret]") {
+        let allowed = chrome.viewer_uid != 0
+            && (c.author_id == chrome.viewer_uid || chrome.viewer_is_editor);
+        if !allowed {
+            return "此条为私密说说，仅发布者可见".to_string();
+        }
+    }
+    text::truncate_chars(&text::plain_text(&c.text), 35)
+}
+
+/// 评论头像（gravatar，同 Typecho 口径；关闭头像或无邮箱时为空）。
+fn comment_avatar_url(chrome: &Chrome<'_>, c: &Comment) -> String {
+    if !chrome.site.flag("commentsAvatar", true) || c.mail.is_empty() {
+        return String::new();
+    }
+    let hash = gravatar_hash(&c.mail);
+    let prefix = chrome.cfg.gravatar_prefix.trim_end_matches('/');
+    let rating = chrome.site.get_or("commentsAvatarRating", "G");
+    format!("{prefix}/{hash}?s=40&r={rating}&d=mm")
 }
 
 fn gravatar_hash(mail: &str) -> String {
@@ -516,6 +687,52 @@ fn shell(
         description.to_string()
     };
     let static_path = theme_asset_prefix(chrome);
+    let hot_posts: Vec<Value> = chrome.hot_posts.iter().map(|p| {
+        let title = if p.has_password() { "密码保护的文章".to_string() } else { p.title.clone() };
+        json!({
+            "title": title,
+            "url": links::content_path(site, p),
+            "views": p.views.max(0),
+            "date": text::format_php_date(site.get_or("postDateFormat", "Y-m-d"), p.created, site.timezone()),
+            "thumb": safe_thumb(text::first_image(&p.text, p.field_str("thumb"))),
+        })
+    }).collect();
+    let random_posts: Vec<Value> = chrome.random_posts.iter().map(|p| {
+        let title = if p.has_password() { "密码保护的文章".to_string() } else { p.title.clone() };
+        json!({
+            "title": title,
+            "url": links::content_path(site, p),
+            "views": p.views.max(0),
+            "date": text::format_php_date(site.get_or("postDateFormat", "Y-m-d"), p.created, site.timezone()),
+            "thumb": safe_thumb(text::first_image(&p.text, p.field_str("thumb"))),
+        })
+    }).collect();
+    let friend_links: Vec<Value> = chrome.friend_links.iter().map(|l| json!({
+        "name": l.name, "url": l.url, "description": l.description, "image": l.image,
+    })).collect();
+    let categories: Vec<Value> = site.categories.iter().map(|c| json!({
+        "name": c.name, "url": links::category_path(site, c), "count": c.count,
+    })).collect();
+    let archives_list: Vec<Value> = chrome.archives.iter().map(|(year, month, ts)| {
+        let mut vals = HashMap::new();
+        vals.insert("year".into(), format!("{year:04}"));
+        vals.insert("month".into(), format!("{month:02}"));
+        let href = links::route_url(site, "archive_month", &vals)
+            .unwrap_or_else(|| links::with_index(site, &format!("/{year:04}/{month:02}/")));
+        json!({"year": year, "month": month, "url": href,
+               "label": text::format_php_date("F Y", *ts, site.timezone())})
+    }).collect();
+    let recent_posts: Vec<Value> = chrome.recent_posts.iter().map(|p| {
+        let title = if p.has_password() { "密码保护的文章".to_string() } else { p.title.clone() };
+        json!({"title": title, "url": links::content_path(site, p)})
+    }).collect();
+    let recent_comments: Vec<Value> = chrome.recent.iter().map(|(c, p)| {
+        let href = format!("{}#comment-{}", links::content_path(site, p), c.coid);
+        json!({"author": c.author, "url": href,
+               "excerpt": public_comment_excerpt(chrome, c)})
+    }).collect();
+    // 自定义左侧导航：外观设置 `asideItems`，空配置只剩首页。
+    let aside_ctx = crate::themes::parse_aside_items(&site.theme_str("asideItems"));
     json!({
         "page_title": page_title,
         "site_title": site.get_or("title", "Tiebidli"),
@@ -526,8 +743,14 @@ fn shell(
         "static": static_path,
         "theme_ready": chrome.theme_ready,
         "logo_url": site.theme_str("logoUrl"),
+        "hide_home": aside_ctx.0,
+        "aside_items": aside_ctx.1.iter().map(|a| json!({
+            "name": a.name, "href": a.href, "icon": a.icon, "target": a.target,
+        })).collect::<Vec<_>>(),
         "year": text::ymd(chrome.now, site.timezone()).0,
         "feed_url": links::feed_path(site, "/"),
+        "comments_feed_url": links::feed_path(site, "/comments/"),
+        "owner_name": owner_name(chrome),
         "feed_abs": abs(&base, &links::feed_path(site, "/")),
         "atom_url": links::feed_path(site, "/atom/"),
         "atom_abs": abs(&base, &links::feed_path(site, "/atom/")),
@@ -536,22 +759,108 @@ fn shell(
             "slug": p.slug,
             "url": links::content_path(site, p),
         })).collect::<Vec<_>>(),
+        "nav_labels": nav_labels(chrome.accept_language),
         "nav_index": false,
         "nav_slug": "",
         "viewer_name": chrome.viewer_name,
         "admin_url": "/admin/index.php",
         "logout_url": if chrome.viewer_name.is_some() { public_logout(chrome) } else { String::new() },
         "sidebar": sidebar_html(chrome),
+        "hot_posts": hot_posts,
+        "random_posts": random_posts,
+        "friend_links": friend_links,
+        "categories": categories,
+        "archives_list": archives_list,
+        "recent_posts": recent_posts,
+        "recent_comments": recent_comments,
+        "all_tags": site.tags.iter().map(|t| json!({
+            "name": t.name, "url": links::tag_path(site, t), "count": t.count,
+        })).collect::<Vec<_>>(),
+        "site_stats": site_stats_json(chrome),
+        "calendar_json": script_json(&archives_list),
+        "cats_json": script_json(&categories),
+        "base_json": script_json(&base),
         "show_archive_title": false,
         "plugin_header": crate::plugins::public_header(site),
         "plugin_footer": crate::plugins::public_footer_page(site, chrome.access_ids.0, chrome.access_ids.1),
     })
 }
 
+/// 侧栏分组文案（对齐参照站 i18n 实测）：
+/// zh（zh-CN / zh-HK / zh-TW …）→ 首页/分类/页面/友链；其余 → Home/Categories/Pages/Links。
+/// 优先级：Accept-Language 主语言；无头或解析不出 → 英文（与参照站 en 实测一致）。
+/// 自定义页面标题走数据源原标题，不在这里硬翻。
+pub fn nav_labels(accept_language: Option<&str>) -> Value {
+    let zh = accept_language
+        .and_then(|h| h.split(',').next())
+        .map(|tag| tag.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .is_some_and(|t| t == "zh" || t.starts_with("zh-"));
+    if zh {
+        json!({"lang": "zh-CN", "home": "首页", "categories": "分类", "pages": "页面", "links": "友链"})
+    } else {
+        json!({"lang": "en", "home": "Home", "categories": "Categories", "pages": "Pages", "links": "Links"})
+    }
+}
+
 fn sidebar_on(site: &Site, key: &str) -> bool {
     match site.theme.get_key("sidebarBlock") {
         None => true,
         Some(value) => value.string_list().iter().any(|item| item == key),
+    }
+}
+
+/// 站点统计（Blog Info）：文章数 / 评论数 / 运行天数 / 最后活动。
+fn site_stats_json(chrome: &Chrome<'_>) -> Value {
+    let days = if chrome.stats.first_created > 0 && chrome.now >= chrome.stats.first_created {
+        (chrome.now - chrome.stats.first_created) / 86400 + 1
+    } else {
+        0
+    };
+    json!({
+        "posts": chrome.stats.posts,
+        "comments": chrome.stats.comments,
+        "days": days,
+        "days_label": days_label(days),
+        "last_activity": chrome.stats.last_activity,
+        "last_activity_label": rel_time(chrome.now, chrome.stats.last_activity),
+    })
+}
+
+/// 站长名：取最新文章作者，无文章回站点标题。
+fn owner_name(chrome: &Chrome<'_>) -> String {
+    chrome
+        .recent_posts
+        .first()
+        .map(|p| p.display_author())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| chrome.site.get_or("title", "Tiebidli").to_string())
+}
+
+/// 运行天数：满年按参照站 `9 Y 156 D` 格式，否则 `N D`。
+fn days_label(days: i64) -> String {
+    if days >= 365 {
+        format!("{} Y {} D", days / 365, days % 365)
+    } else {
+        format!("{days}")
+    }
+}
+
+/// 最后活动：贴近参照站 `1 Year Ago` 口径的相对时间。
+fn rel_time(now: i64, ts: i64) -> String {
+    let d = now.saturating_sub(ts);
+    if ts <= 0 {
+        return "-".into();
+    }
+    if d < 3600 {
+        format!("{} Min Ago", (d / 60).max(1))
+    } else if d < 86400 {
+        format!("{} H Ago", d / 3600)
+    } else if d < 86400 * 30 {
+        format!("{} D Ago", d / 86400)
+    } else if d < 86400 * 365 {
+        format!("{} Mon Ago", d / (86400 * 30))
+    } else {
+        format!("{} Year Ago", d / (86400 * 365))
     }
 }
 
@@ -574,11 +883,28 @@ fn sidebar_html(chrome: &Chrome<'_>) -> String {
         }
         html.push_str("</ul></section>");
     }
+    if !chrome.hot_posts.is_empty() {
+        html.push_str("<section class=\"widget widget-hots\"><h3 class=\"widget-title\">热门文章</h3><ul class=\"widget-list\">");
+        for post in chrome.hot_posts.iter().take(10) {
+            let title = if post.has_password() {
+                "密码保护的文章"
+            } else {
+                post.title.as_str()
+            };
+            html.push_str(&format!(
+                "<li><a href=\"{}\">{}</a> <span class=\"views\">浏览次数: {}</span></li>",
+                html_escape(&links::content_path(site, post)),
+                html_escape(title),
+                post.views.max(0),
+            ));
+        }
+        html.push_str("</ul></section>");
+    }
     if sidebar_on(site, "ShowRecentComments") {
         html.push_str("<section class=\"widget\"><h3 class=\"widget-title\">最近回复</h3><ul class=\"widget-list\">");
         for (comment, post) in chrome.recent {
             let href = format!("{}#comment-{}", links::content_path(site, post), comment.coid);
-            let excerpt = text::truncate_chars(&text::plain_text(&comment.text), 35);
+            let excerpt = public_comment_excerpt(chrome, comment);
             html.push_str(&format!(
                 "<li><a href=\"{}\">{}</a>: {}</li>",
                 html_escape(&href),
@@ -606,6 +932,18 @@ fn sidebar_html(chrome: &Chrome<'_>) -> String {
                 "<li><a href=\"{}\">{}</a></li>",
                 html_escape(&href),
                 html_escape(&label)
+            ));
+        }
+        html.push_str("</ul></section>");
+    }
+    if !chrome.friend_links.is_empty() {
+        html.push_str("<section class=\"widget widget-links\"><h3 class=\"widget-title\">友情链接</h3><ul class=\"widget-list\">");
+        for link in chrome.friend_links {
+            html.push_str(&format!(
+                "<li><a href=\"{}\" title=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a></li>",
+                html_escape(&link.url),
+                html_escape(&link.description),
+                html_escape(&link.name),
             ));
         }
         html.push_str("</ul></section>");
@@ -693,5 +1031,69 @@ fn format_title(heading: &str, chrome: &Chrome<'_>, page: i64) -> String {
         format!("{prefix}{site_title}")
     } else {
         format!("{prefix}{heading} - {site_title}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cross_body_html, nav_labels, safe_thumb, script_json};
+
+    #[test]
+    fn cross_body_html_never_panics_on_reversed_or_unclosed_secret_tags() {
+        let reversed = cross_body_html("[/secret][secret]", false, false);
+        assert!(reversed.contains("[/secret]") || !reversed.is_empty());
+        let unclosed = cross_body_html("[secret]还没写完", true, true);
+        assert!(unclosed.contains("还没写完"), "{unclosed}");
+        let hidden = cross_body_html("前[secret]秘密[/secret]后", false, false);
+        assert!(hidden.contains("私密说说"), "{hidden}");
+        assert!(!hidden.contains("秘密"), "{hidden}");
+        let unclosed_anon = cross_body_html("[secret]还没写完的秘密", false, false);
+        assert!(!unclosed_anon.contains("秘密"), "{unclosed_anon}");
+        let shown = cross_body_html("[secret]秘密\n第二行[/secret]", true, true);
+        assert!(shown.contains("秘密"), "{shown}");
+    }
+
+    #[test]
+    fn thumbs_and_inline_json_are_safe() {
+        for bad in [
+            Some("x\" onerror=\"alert(1)".to_string()),
+            Some("javascript:alert(1)".to_string()),
+            Some("url(https://a/b)".to_string()),
+            Some("https://a/b c".to_string()),
+            Some("".to_string()),
+            None,
+        ] {
+            assert!(safe_thumb(bad.clone()).is_none(), "{bad:?}");
+        }
+        assert_eq!(safe_thumb(Some("https://a/b.jpg".into())), Some("https://a/b.jpg".into()));
+        assert_eq!(safe_thumb(Some("/usr/uploads/a.png".into())), Some("/usr/uploads/a.png".into()));
+        let encoded = script_json(&"</script><script>alert(1)</script>");
+        assert!(!encoded.contains('<'), "{encoded}");
+        assert!(!encoded.contains('>'), "{encoded}");
+        assert!(encoded.contains("\\u003c/script"), "{encoded}");
+    }
+
+    fn label(header: Option<&str>, key: &str) -> String {
+        nav_labels(header)[key].as_str().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn nav_labels_default_english() {
+        assert_eq!(label(None, "home"), "Home");
+        assert_eq!(label(Some(""), "categories"), "Categories");
+        assert_eq!(label(Some("en-US,en;q=0.9"), "pages"), "Pages");
+        assert_eq!(label(Some("fr-FR,fr;q=0.8"), "links"), "Links");
+    }
+
+    #[test]
+    fn nav_labels_chinese() {
+        for h in ["zh-CN,zh;q=0.9", "zh", "zh-HK", "ZH-tw;q=0.8", " zh-CN "] {
+            assert_eq!(label(Some(h), "home"), "首页", "{h}");
+            assert_eq!(label(Some(h), "categories"), "分类", "{h}");
+            assert_eq!(label(Some(h), "pages"), "页面", "{h}");
+            assert_eq!(label(Some(h), "links"), "友链", "{h}");
+        }
+        assert_eq!(nav_labels(Some("zh-CN"))["lang"], "zh-CN");
+        assert_eq!(nav_labels(None)["lang"], "en");
     }
 }

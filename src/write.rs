@@ -303,10 +303,46 @@ impl Db {
         Ok(())
     }
 
+    pub async fn comment_author(&self, coid: i64) -> Result<i64, sqlx::Error> {
+        let sql = format!("SELECT authorId FROM {} WHERE coid = ?", self.table("comments"));
+        let row = sqlx::query(&sql)
+            .bind(coid)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        crate::db::col_i64(&row, "authorId")
+    }
+
+    pub async fn update_comment_text(&self, coid: i64, text: &str) -> Result<(), sqlx::Error> {
+        let sql = format!("UPDATE {} SET text = ? WHERE coid = ?", self.table("comments"));
+        sqlx::query(&sql).bind(text).bind(coid).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn delete_comment(&self, coid: i64) -> Result<(), sqlx::Error> {
         let cid = comment_cid(self, coid).await?;
+        // 连同所有子孙回复一起删除，避免留下指向不存在父级的孤儿评论。
+        let mut pending = vec![coid];
+        let mut i = 0;
+        while i < pending.len() {
+            let sql = format!("SELECT coid FROM {} WHERE parent = ?", self.table("comments"));
+            let rows = sqlx::query(&sql)
+                .bind(pending[i])
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                if let Ok(child) = crate::db::col_i64(row, "coid") {
+                    if child > 0 && !pending.contains(&child) {
+                        pending.push(child);
+                    }
+                }
+            }
+            i += 1;
+        }
         let sql = format!("DELETE FROM {} WHERE coid = ?", self.table("comments"));
-        sqlx::query(&sql).bind(coid).execute(&self.pool).await?;
+        for id in pending {
+            sqlx::query(&sql).bind(id).execute(&self.pool).await?;
+        }
         if let Some(cid) = cid {
             refresh_comment_count(self, cid).await?;
         }
@@ -315,7 +351,7 @@ impl Db {
 
     pub async fn list_comments(&self, limit: i64) -> Result<Vec<Comment>, sqlx::Error> {
         let sql = format!(
-            "SELECT coid, cid, created, author, authorId, ownerId, mail, url, ip, text, type, status, parent \
+            "SELECT coid, cid, created, author, authorId, ownerId, mail, url, ip, agent, text, type, status, parent \
              FROM {} ORDER BY created DESC, coid DESC LIMIT ?",
             self.table("comments")
         );
@@ -550,7 +586,7 @@ impl Db {
 
     pub async fn comment_by_coid(&self, coid: i64) -> Result<Option<Comment>, sqlx::Error> {
         let sql = format!(
-            "SELECT coid, cid, created, author, authorId, ownerId, mail, url, ip, text, type, status, parent \
+            "SELECT coid, cid, created, author, authorId, ownerId, mail, url, ip, agent, text, type, status, parent \
              FROM {} WHERE coid = ? LIMIT 1",
             self.table("comments")
         );
@@ -1491,6 +1527,7 @@ fn map_comment_row(row: &sqlx::any::AnyRow) -> Comment {
         mail: col_str(row, "mail"),
         url: col_str(row, "url"),
         ip: col_str(row, "ip"),
+        agent: col_str(row, "agent"),
         text: col_str(row, "text"),
         kind: col_str(row, "type"),
         status: col_str(row, "status"),
